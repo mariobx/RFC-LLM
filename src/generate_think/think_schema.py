@@ -5,19 +5,35 @@ from pydantic import BaseModel, Field
 
 
 class SynthesizedReasoningSteps(BaseModel):
-    """Structured 5-phase hindsight reasoning steps with compiler-feedback backtracking."""
+    """Structured 5-phase hindsight reasoning steps with compiler-feedback backtracking.
 
+    `full_thinking_monologue` is declared FIRST so autoregressive JSON generation devotes full
+    attention and exact CPSA S-expression detail to the primary `<think>` trace before summarizing
+    into UI phase cards `step1`..`step5`.
+    """
+
+    full_thinking_monologue: str = Field(
+        ...,
+        description=(
+            "Primary, complete, natural first-person reasoning scratchpad (written FIRST with full detail, "
+            "never a short summary and never a numbered rubric). Reads the protocol specification, maps fields "
+            "to exact CPSA sorts, drafts literal CPSA S-expression traces ((vars ...), (send ...), (recv ...), "
+            "(enc ...), (cat ...), (exp (gen) ...), (defskeleton ...)) without invented pseudo-code, performs "
+            "organic 'Wait—let me check...' CPSA 4.4.9 invariant self-corrections without quoting compiler logs "
+            "or Haskell internal dumps, and finalizes the POV and secrecy preskeletons. Omit outer <think> tags."
+        ),
+    )
     step1_protocol_and_algebra: str = Field(
         ...,
         description=(
             "First-person deduction of the protocol scope, participating principals, "
-            "and why 'basic' or 'diffie-hellman' message algebra is required by the RFC text."
+            "and why 'basic' or 'diffie-hellman' message algebra is required by the specification text."
         ),
     )
     step2_principals_and_variables: str = Field(
         ...,
         description=(
-            "First-person mapping of RFC message fields to CPSA variable identifiers and sorts "
+            "First-person mapping of specification message fields to CPSA variable identifiers and sorts "
             "(name, text, data, skey, akey, rndx, expt, chan, locn, mesg), justifying sort rules."
         ),
     )
@@ -32,25 +48,16 @@ class SynthesizedReasoningSteps(BaseModel):
         ...,
         description=(
             "Explicit self-correction, backtracking ('Wait—let me check...'), and formal verification "
-            "of CPSA 4.4.9 compiler invariants: cpsa4roletran term destructibility, inputs/outputs "
-            "disjointness from uniq-orig/uniq-gen, Equation 10.1 encryption key sort rules, and "
-            "avoidance/resolution of any Stage 5 or Stage 6 compiler diagnostics."
+            "of CPSA 4.4.9 invariants: roletran term destructibility, inputs/outputs disjointness from "
+            "uniq-orig/uniq-gen, Equation 10.1 encryption key sort rules, and Diffie-Hellman rndx/expt rules."
         ),
     )
     step5_preskeleton_verdicts_and_goals: str = Field(
         ...,
         description=(
-            "Derivation of the 3-Point-of-View defskeleton blocks: why participant POV skeletons "
+            "Derivation of the Point-of-View and secrecy defskeleton blocks: why participant POV skeletons "
             "omit deflistener to realize multi-strand authentication shapes, and how the secrecy "
-            "skeleton uses deflistener alongside non-orig/uniq-orig/uniq-gen assumptions."
-        ),
-    )
-    full_thinking_monologue: str = Field(
-        ...,
-        description=(
-            "Cohesive, natural first-person reasoning monologue integrating Steps 1-5 (including "
-            "backtracking and compiler invariant checks) without <think> wrapper tags. Never mention "
-            "that a ground-truth AST or .scm was provided in advance."
+            "skeleton uses deflistener alongside non-orig/uniq-orig/uniq-gen assumptions and neq facts."
         ),
     )
 

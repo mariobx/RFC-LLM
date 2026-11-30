@@ -12,6 +12,7 @@ from src.generate_think.think_schema import SynthesizedReasoningSteps, ThinkArti
 from src.generate_think.dspy_think_synthesizer import (
     _clean_rfc_title,
     _clean_spec_slice,
+    _humanize_compiler_diagnostic,
     _parse_think_synthesizer_json,
     _sanitize_hindsight_leakage,
     _strip_archival_scm_headers,
@@ -518,3 +519,17 @@ def test_sft_hygiene_helpers_and_think_aware_json_parser():
     prefixed = '<think>internal scratchpad</think>\n```json\n{"step1_protocol_and_algebra": "dh"}\n```'
     parsed_prefixed = _parse_think_synthesizer_json(prefixed)
     assert parsed_prefixed["step1_protocol_and_algebra"] == "dh"
+
+    # Full thinking monologue must be declared FIRST in SynthesizedReasoningSteps schema
+    assert list(SynthesizedReasoningSteps.model_fields.keys())[0] == "full_thinking_monologue"
+
+    # Haskell compiler internal dumps must be scrubbed cleanly
+    raw_haskell = '[G (fromList [(Id (10,"alice_exp"),(Expt,1))])] Expts must first be received, rndxs first sent: at event 0'
+    humanized = _humanize_compiler_diagnostic(raw_haskell)
+    assert "fromList" not in humanized
+    assert "Id (" not in humanized
+    assert "alice_exp" in humanized
+    humanized_mkvar = _humanize_compiler_diagnostic('mkVar: Variables of sort base are now deprecated Id (9,"bob_key")')
+    assert "mkVar" not in humanized_mkvar
+    assert "Id (" not in humanized_mkvar
+    assert "bob_key" in humanized_mkvar

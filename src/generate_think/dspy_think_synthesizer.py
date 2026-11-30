@@ -277,38 +277,64 @@ def _clean_compiler_diagnostic(diag: Optional[str], fallback: str = "compiler di
     return cleaned or fallback
 
 
+def _humanize_compiler_diagnostic(diag: Optional[str], fallback: str = "CPSA invariant violation") -> str:
+    """Translates raw MITRE CPSA Haskell stderr strings (e.g. `[G (fromList [(Id (10,"x"),(Expt,1))])]`,
+    `mkVar:`, `Id (9,"y")`) into clean, human-readable CPSA domain descriptions free of compiler internals.
+    """
+    cleaned = _clean_compiler_diagnostic(diag, fallback=fallback)
+    # Extract any variable names referenced inside Haskell `[G (fromList [(Id (10,"var"),...)])]` before stripping
+    g_vars = re.findall(r'Id\s*\(\d+,\s*"([^"]+)"\)', cleaned)
+    cleaned = re.sub(r"\[G\s*\(fromList\s*\[.*?\]\)\]\s*", "", cleaned)
+    cleaned = re.sub(r'Id\s*\(\d+,\s*"([^"]+)"\)', r"`\1`", cleaned)
+    cleaned = re.sub(r"\bmkVar:\s*", "", cleaned)
+    cleaned = re.sub(r"\bcpsa4\s+-l\s+\d+\b", "cpsa4", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if g_vars and not any(v in cleaned for v in g_vars):
+        cleaned = f"{cleaned} (for {', '.join(f'`{v}`' for v in dict.fromkeys(g_vars))})"
+    return cleaned or fallback
+
+
 def _extract_compiler_backtracking_summary(trajectory_data: Dict[str, Any]) -> str:
-    """Extracts Stage 2, Stage 5, and Stage 6 pitfalls as forward-looking CPSA design self-checks."""
+    """Extracts Stage 2, Stage 5, and Stage 6 pitfalls as forward-looking CPSA design self-checks
+    without exposing raw Haskell AST dumps or CLI flags.
+    """
     lines: List[str] = []
     algebra = trajectory_data.get("rfc_metadata", {}).get("algebra", "basic")
 
     stage2 = trajectory_data.get("stage2_initial_extraction", {})
     if stage2.get("schema_self_correction_triggered") and stage2.get("schema_validation_error"):
         lines.append(
-            f"- Self-check on CPSA AST scoping: avoid `{stage2['schema_validation_error']}`."
+            f"- Self-check on CPSA AST scoping: avoid `{_humanize_compiler_diagnostic(stage2['schema_validation_error'])}`."
         )
 
     stage5 = trajectory_data.get("stage5_preflight_gate", {})
+    seen_diags: set = set()
     for att in stage5.get("repair_attempts", []):
-        diag = _clean_compiler_diagnostic(
+        diag = _humanize_compiler_diagnostic(
             att.get("parsed_diagnostic") or att.get("raw_stderr"),
-            fallback="roletran executability failure",
+            fallback="role executability violation",
         )
+        if diag in seen_diags:
+            continue
+        seen_diags.add(diag)
         lines.append(
-            f"- Backtracking self-check ('Wait—let me check role executability...'): if we are not careful, "
-            f"`{stage5.get('validator_binary', 'cpsa4roletran')}` would reject with `{diag}`. "
-            f"Explain how the role's `(inputs ...)` and key declarations avoid this error."
+            f"- Modeling pitfall to catch naturally mid-thought ('Wait—let me check CPSA 4.4.9 rules...'): "
+            f"a naive draft would violate CPSA's invariant ({diag}). Reason organically from first principles "
+            f"about how our sorts, `(inputs ...)`, and trace order avoid this trap (do NOT quote raw compiler stderr)."
         )
 
     stage6 = trajectory_data.get("stage6_cpsa4_solver", {})
     for att in stage6.get("repair_attempts", []):
-        diag = _clean_compiler_diagnostic(
+        diag = _humanize_compiler_diagnostic(
             att.get("parsed_diagnostic") or att.get("raw_stderr"),
-            fallback="cpsa4 solver failure",
+            fallback="CPSA solver sort/origination violation",
         )
+        if diag in seen_diags:
+            continue
+        seen_diags.add(diag)
         lines.append(
-            f"- Backtracking self-check ('Hold on—let me check CPSA sort and origination rules...'): "
-            f"avoid `{diag}` by ensuring sort and origination consistency across roles and skeletons."
+            f"- Modeling pitfall to catch naturally mid-thought ('Hold on—let me verify CPSA sort and origination rules...'): "
+            f"a naive draft would hit ({diag}). Explain organically how our role and skeleton assumptions prevent it."
         )
 
     if algebra == "diffie-hellman":
@@ -524,7 +550,7 @@ def compile_deterministic_reasoning_steps(trajectory_data: Dict[str, Any]) -> Sy
 
 
 def _sanitize_hindsight_leakage(text: str) -> str:
-    """Removes any accidental references to pre-supplied AST/trajectory artifacts."""
+    """Removes any accidental references to pre-supplied AST/trajectory artifacts or raw Haskell compiler dumps."""
     banned_patterns = [
         (
             r"(?i)\bin the (?:provided|given|supplied) (?:final_ast|initial_ast|final_scm|initial_scm|ast|scm|trajectory|scaffold)\b",
@@ -537,6 +563,10 @@ def _sanitize_hindsight_leakage(text: str) -> str:
         (r"(?i)\baccording to the trajectory metadata\b", "by CPSA's strand-space semantics"),
         (r"(?i)\bthe compiler backtracking history (?:indicates|shows) that\b", "Wait—let me verify CPSA's compiler invariants:"),
         (r"(?i)\bthe preskeleton verdicts confirm that\b", "To verify our security goals in CPSA,"),
+        (r"\[G\s*\(fromList\s*\[.*?\]\)\]\s*", ""),
+        (r'Id\s*\(\d+,\s*"([^"]+)"\)', r"`\1`"),
+        (r"\bmkVar:\s*", ""),
+        (r"\bcpsa4\s+-l\s+\d+\b", "cpsa4"),
     ]
     cleaned = text.strip()
     for pat, repl in banned_patterns:
@@ -548,8 +578,8 @@ def _sanitize_hindsight_leakage(text: str) -> str:
 
 
 def _compose_comprehensive_monologue(steps: SynthesizedReasoningSteps) -> str:
-    """Ensures full_thinking_monologue preserves complete variable mappings, sorts, and S-expression terms
-    without degrading into a short abbreviated summary of Steps 1–5.
+    """Ensures full_thinking_monologue preserves complete variable mappings, sorts, and literal
+    `(send ...)` / `(recv ...)` CPSA S-expressions without degrading into a paraphrased summary.
     """
     parts = [
         steps.step1_protocol_and_algebra.strip(),
@@ -564,7 +594,9 @@ def _compose_comprehensive_monologue(steps: SynthesizedReasoningSteps) -> str:
         tok in monologue
         for tok in ("(cat", "(enc", "(exp", "(hash", "(send", "(recv", "(vars", "(defrole")
     )
-    if has_sexpr and len(monologue) >= max(300, int(0.55 * steps_sum)):
+    step3_has_trace = "(send " in steps.step3_message_flow_and_terms or "(recv " in steps.step3_message_flow_and_terms
+    mono_has_trace = "(send " in monologue or "(recv " in monologue or "(load " in monologue
+    if has_sexpr and (mono_has_trace or not step3_has_trace) and len(monologue) >= max(300, int(0.55 * steps_sum)):
         return monologue
     return "\n\n".join(p for p in parts if p)
 
