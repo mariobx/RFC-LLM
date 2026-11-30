@@ -7,8 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
+import pytest
 
+from src.generate_think.cli import resolve_output_bundle_dir
 from src.generate_think.think_schema import SynthesizedReasoningSteps, ThinkArtifactBundle
+from src.system_config import SYSTEM_CONFIG
 from src.generate_think.dspy_think_synthesizer import (
     _clean_rfc_title,
     _clean_spec_slice,
@@ -533,3 +536,24 @@ def test_sft_hygiene_helpers_and_think_aware_json_parser():
     assert "mkVar" not in humanized_mkvar
     assert "Id (" not in humanized_mkvar
     assert "bob_key" in humanized_mkvar
+
+
+def test_resolve_output_bundle_dir_flag(tmp_path):
+    assert resolve_output_bundle_dir(None, None) is None
+    assert (
+        resolve_output_bundle_dir(None, "deepseek_deepseek-v4-pro_think")
+        == (SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR / "deepseek_deepseek-v4-pro_think").resolve()
+    )
+    assert (
+        resolve_output_bundle_dir(None, "deepseek/deepseek-v4-pro")
+        == (SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR / "deepseek_deepseek-v4-pro").resolve()
+    )
+    assert (
+        resolve_output_bundle_dir(str(tmp_path), "openai/gpt-oss-120b")
+        == (tmp_path / "openai_gpt-oss-120b").resolve()
+    )
+    assert resolve_output_bundle_dir(str(tmp_path), None) == tmp_path.resolve()
+    with pytest.raises(ValueError):
+        resolve_output_bundle_dir(None, "   ")
+    with pytest.raises(ValueError):
+        resolve_output_bundle_dir(None, "///")

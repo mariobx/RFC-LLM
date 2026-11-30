@@ -1,6 +1,7 @@
 """Command-line interface for Phase 3 Hindsight Reasoning (<think>) Synthesis & Viewer."""
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -10,6 +11,38 @@ from src.generate_think.dspy_think_synthesizer import get_think_cost_summary, pr
 from src.logging_config import configure_pipeline_logging
 from src.system_config import SYSTEM_CONFIG
 from src.visualizer.think_server import run_think_visualizer_in_background
+
+
+def resolve_output_bundle_dir(
+    bundle_dir: Optional[str],
+    output_name: Optional[str],
+) -> Optional[Path]:
+    """Resolves `--bundle-dir` and/or `--output-name` into a target bundle directory.
+
+    - `--output-name <NAME>` alone creates `SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR / <safe_name>`
+      (e.g. `output/deepseek_deepseek-v4-pro_think`). Any `/`, `\\`, `:`, or whitespace in
+      `<NAME>` (such as `deepseek/deepseek-v4-pro`) is normalized to `_` so a single flat
+      directory is created under `output/`.
+    - `--bundle-dir <DIR>` + `--output-name <NAME>` creates `<DIR>/<safe_name>`.
+    - `--bundle-dir <DIR>` alone resolves `<DIR>` directly.
+    - Neither returns `None` (in-place synthesis alongside `*_trajectory.json`).
+    """
+    clean_name: Optional[str] = None
+    if output_name is not None:
+        stripped = output_name.strip().strip("/\\")
+        sanitized = re.sub(r"[/\\:\s]+", "_", stripped)
+        sanitized = re.sub(r"_+", "_", sanitized).strip(".")
+        if not sanitized:
+            raise ValueError(f"Invalid --output-name value: {output_name!r}")
+        clean_name = sanitized
+
+    if bundle_dir and clean_name:
+        return (Path(bundle_dir).expanduser().resolve() / clean_name).resolve()
+    if clean_name:
+        return (SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR / clean_name).resolve()
+    if bundle_dir:
+        return Path(bundle_dir).expanduser().resolve()
+    return None
 
 
 def _serve_forever(url: str, keep_alive_seconds: int = -1) -> None:
@@ -104,6 +137,19 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--output-name",
+        "-o",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help=(
+            "Named output directory under output/ (e.g. 'deepseek_deepseek-v4-pro_think' or "
+            "'deepseek/deepseek-v4-pro' -> output/deepseek_deepseek-v4-pro). Exports a "
+            "self-contained bundle directory without mutating target_paths. If combined with "
+            "--bundle-dir DIR, writes to DIR/<NAME>."
+        ),
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Regenerate <protocol>_think.json even when a valid one already exists (default: skip-existing).",
@@ -186,7 +232,10 @@ def main() -> None:
             sys.exit(1)
         targets.append(t)
 
-    bundle_dir: Optional[Path] = Path(args.bundle_dir).resolve() if args.bundle_dir else None
+    try:
+        bundle_dir = resolve_output_bundle_dir(args.bundle_dir, args.output_name)
+    except ValueError as exc:
+        parser.error(str(exc))
     active_model = args.model or SYSTEM_CONFIG.DEFAULT_THINK_MODEL
     effective_workers = args.workers if args.workers is not None else (1 if args.mode == "deterministic" else 4)
 
