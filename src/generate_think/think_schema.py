@@ -1,6 +1,6 @@
 """Pydantic Schemas for Phase 3 Hindsight Reasoning (<think>) Synthesis and SFT/DPO Curation."""
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 from pydantic import BaseModel, Field
 
 
@@ -62,7 +62,10 @@ class DPOContrastivePair(BaseModel):
     attempt_number: int = Field(..., description="1-based repair attempt index")
     compiler_diagnostic: str = Field(..., description="Exact compiler or solver error diagnostic that rejected the candidate")
     rag_query: Optional[str] = Field(default=None, description="RAG query used to retrieve MITRE CPSA manual guidance")
-    retrieved_chunk_ids: List[int] = Field(default_factory=list, description="MITRE CPSA manual chunk IDs retrieved")
+    retrieved_chunk_ids: List[Union[int, str]] = Field(
+        default_factory=list,
+        description="MITRE CPSA KB section/example IDs (str) or legacy manual chunk IDs (int) retrieved",
+    )
     prompt_messages: List[Dict[str, str]] = Field(
         ...,
         description="Input conversation messages ([system, user]) shared by chosen and rejected completions",
@@ -91,6 +94,10 @@ class ThinkArtifactBundle(BaseModel):
     synthesis_mode: str = Field(
         ...,
         description="Method used to synthesize thinking tokens ('dspy_hindsight_llm' or 'deterministic_ast_compiler')",
+    )
+    synthesis_model: Optional[str] = Field(
+        default=None,
+        description="Provider/model identifier used to synthesize thinking tokens",
     )
     source_trajectory_file: str = Field(..., description="Filename of the source <protocol>_trajectory.json")
     target_scm_file: str = Field(..., description="Filename of the target <protocol>.scm")

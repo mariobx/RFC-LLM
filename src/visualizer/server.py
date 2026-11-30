@@ -623,6 +623,12 @@ class VisualizerServer:
         if SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR.exists():
             self.app.router.add_static("/output", SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR, show_index=True)
 
+        # Mount dedicated Phase 3 (<think>) Viewer at /think and /api/think/*
+        from src.visualizer.think_server import ThinkVisualizerServer
+
+        self._think_server = ThinkVisualizerServer(target_dirs=[], host=self.host, port=self.port)
+        self._think_server.register_routes(self.app, mount_root=False)
+
     async def handle_csv(self, request: web.Request) -> web.Response:
         """Reads and parses the active run's 67-column CSV ledger in a worker thread off the main event loop."""
         payload = await asyncio.to_thread(_load_csv_analytics_payload)

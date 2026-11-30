@@ -1,27 +1,61 @@
-"""Command-line interface for Phase 3 Hindsight Reasoning (<think>) Synthesis."""
+"""Command-line interface for Phase 3 Hindsight Reasoning (<think>) Synthesis & Viewer."""
 
 import argparse
 import sys
+import time
 from pathlib import Path
+from typing import List, Optional
 
+from src.generate_think.dspy_think_synthesizer import get_think_cost_summary, process_targets
 from src.logging_config import configure_pipeline_logging
 from src.system_config import SYSTEM_CONFIG
-from src.generate_think.dspy_think_synthesizer import process_run_directory
+from src.visualizer.think_server import run_think_visualizer_in_background
+
+
+def _serve_forever(url: str, keep_alive_seconds: int = -1) -> None:
+    """Blocks while the Think Visualizer server runs until interrupted or timeout expires."""
+    print(f"\n[THINK VIEWER] Live at: {url}")
+    if keep_alive_seconds < 0:
+        print("[THINK VIEWER] Press Ctrl+C to stop.")
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print("\n[THINK VIEWER] Stopped.")
+    elif keep_alive_seconds > 0:
+        print(f"[THINK VIEWER] Keeping server active for {keep_alive_seconds}s...")
+        try:
+            time.sleep(keep_alive_seconds)
+        except KeyboardInterrupt:
+            print("\n[THINK VIEWER] Stopped.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "RFC-LLM Phase 3 (<think> Synthesizer): Generates <protocol>_think.json alongside "
-            "<protocol>_trajectory.json using DSPy Hindsight Rationalization + Compiler Backtracking."
+            "RFC-LLM Phase 3 (<think> Synthesizer & Viewer): Generates <protocol>_think.json alongside "
+            "<protocol>_trajectory.json, optionally exports self-contained per-protocol directories via "
+            "--bundle-dir, and serves a dedicated monochrome Think Viewer UI."
         ),
     )
     parser.add_argument(
-        "target_path",
+        "target_paths",
+        nargs="*",
         type=str,
         help=(
-            "Path to a timestamped run directory (e.g. output/run_2026-10-19_19-17-33), "
-            "a metadata_index.json file, an RFC directory, or a specific <protocol>_trajectory.json file."
+            "One or more paths to timestamped run directories (e.g. output/run_2026-10-19_19-17-33), "
+            "metadata_index.json files, RFC directories, or <protocol>_trajectory.json files."
+        ),
+    )
+    parser.add_argument(
+        "--view",
+        nargs="+",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Read-only Think Viewer mode: serve the monochrome <think> UI for one or more "
+            "bundle/run directories without running synthesis."
         ),
     )
     parser.add_argument(
@@ -30,9 +64,17 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Provider-agnostic model identifier (e.g. 'strata/unsloth-iq4_xs', 'ollama/qwq:32b', 'nous/deepseek/deepseek-chat', "
-            "'gemini/gemini-2.5-flash'). Defaults to `model:` in prompts/07_think_token_synthesizer.md."
+            "Provider-agnostic model identifier (e.g. 'nous/anthropic/claude-haiku-5.5', "
+            "'nous/deepseek/deepseek-v4.1-flash-1017', 'strata/unsloth-iq4_xs', 'ollama/qwq:32b'). "
+            "Defaults to `model:` in prompts/07_think_token_synthesizer.md."
         ),
+    )
+    parser.add_argument(
+        "--workers",
+        "-j",
+        type=int,
+        default=None,
+        help="Parallel synthesis worker threads (default: 4 for llm/auto, 1 for deterministic).",
     )
     parser.add_argument(
         "--mode",
@@ -40,8 +82,8 @@ def main() -> None:
         default="auto",
         help=(
             "Synthesis mode: 'auto' (DSPy/LLM hindsight rationalization with deterministic fallback), "
-            "'llm' (DSPy/LLM hindsight rationalization), or 'deterministic' (100%% programmatic AST + "
-            "compiler trajectory rendering with zero LLM calls)."
+            "'llm' (strict DSPy/LLM hindsight rationalization, no fallback), or 'deterministic' "
+            "(100%% programmatic AST + compiler trajectory rendering with zero LLM calls)."
         ),
     )
     parser.add_argument(
@@ -51,45 +93,174 @@ def main() -> None:
         help="Minimum verification quality tier to synthesize <think> tokens for (default: BRONZE).",
     )
     parser.add_argument(
+        "--bundle-dir",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Export a self-contained dataset directory where each protocol gets its own folder "
+            "containing EVERY artifact (.scm, *_shapes.xhtml, .xhtml, _trajectory.json, _think.json, "
+            "slices, logs, Makefile) plus top-level MANIFEST.csv, sft_train.jsonl, and dpo_pairs.jsonl."
+        ),
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Regenerate <protocol>_think.json even when a valid one already exists (default: skip-existing).",
+    )
+    parser.add_argument(
+        "--no-dedup",
+        action="store_true",
+        help="Disable cross-run deduplication by canonical protocol ID.",
+    )
+    parser.add_argument(
         "--no-jsonl",
         action="store_true",
-        help="Do not export consolidated sft_train.jsonl and dpo_pairs.jsonl in the run directory.",
+        help="Do not export consolidated sft_train.jsonl and dpo_pairs.jsonl.",
+    )
+    vis_group = parser.add_mutually_exclusive_group()
+    vis_group.add_argument(
+        "--visualize",
+        dest="visualize",
+        action="store_true",
+        default=True,
+        help="Launch the live monochrome Think Viewer web UI during synthesis (default: enabled).",
+    )
+    vis_group.add_argument(
+        "--no-visualize",
+        dest="visualize",
+        action="store_false",
+        help="Disable the live web UI during synthesis.",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Host interface for the Think Viewer web server (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8090,
+        help="Port for the Think Viewer web server (default: 8090).",
+    )
+    parser.add_argument(
+        "--keep-alive",
+        nargs="?",
+        const=-1,
+        default=0,
+        type=int,
+        metavar="SECONDS",
+        help="Keep the Think Viewer running after synthesis finishes (omit value to stay alive until Ctrl+C).",
     )
 
     args = parser.parse_args()
-    target = Path(args.target_path)
-
-    if not target.exists():
-        print(f"Error: Target path does not exist: {target}", file=sys.stderr)
-        sys.exit(1)
-
     configure_pipeline_logging()
+
+    # Read-only viewer mode (`./rfc-think --view <dir>`)
+    if args.view:
+        view_paths: List[Path] = []
+        for raw_v in args.view:
+            vp = Path(raw_v).resolve()
+            if not vp.exists():
+                print(f"Error: View path does not exist: {vp}", file=sys.stderr)
+                sys.exit(1)
+            view_paths.append(vp)
+
+        server = run_think_visualizer_in_background(
+            target_dirs=view_paths,
+            host=args.host,
+            port=args.port,
+        )
+        _serve_forever(server.url, keep_alive_seconds=-1)
+        return
+
+    if not args.target_paths:
+        parser.error("Provide one or more target_paths for synthesis, or use --view <DIR> to browse existing outputs.")
+
+    targets: List[Path] = []
+    for raw_t in args.target_paths:
+        t = Path(raw_t).resolve()
+        if not t.exists():
+            print(f"Error: Target path does not exist: {t}", file=sys.stderr)
+            sys.exit(1)
+        targets.append(t)
+
+    bundle_dir: Optional[Path] = Path(args.bundle_dir).resolve() if args.bundle_dir else None
     active_model = args.model or SYSTEM_CONFIG.DEFAULT_THINK_MODEL
+    effective_workers = args.workers if args.workers is not None else (1 if args.mode == "deterministic" else 4)
 
     print(f"\n{'=' * 70}")
     print(" RFC-LLM PHASE 3: HINDSIGHT REASONING (<think>) SYNTHESIZER")
     print(f"{'=' * 70}")
-    print(f"- Target Path : {target.resolve()}")
+    print(f"- Target(s)   : {', '.join(str(t) for t in targets)}")
+    if bundle_dir:
+        print(f"- Bundle Dir  : {bundle_dir}")
     print(f"- Mode        : {args.mode}")
     if args.mode != "deterministic":
         print(f"- Model       : {active_model}")
+    print(f"- Workers     : {effective_workers}")
     print(f"- Min Tier    : {args.min_tier}")
+    print(f"- Resume Mode : {'overwrite' if args.overwrite else 'skip-existing'}")
+    print(f"- Deduplicate : {not args.no_dedup}")
+
+    think_server = None
+    if args.visualize:
+        watch_dirs = [bundle_dir] if bundle_dir else targets
+        think_server = run_think_visualizer_in_background(
+            target_dirs=watch_dirs,
+            host=args.host,
+            port=args.port,
+            title_label=bundle_dir.name if bundle_dir else None,
+        )
+        print(f"- Think UI    : {think_server.url}")
     print(f"{'=' * 70}\n")
 
-    generated_files = process_run_directory(
-        target_path=target,
+    t0 = time.monotonic()
+    generated_files = process_targets(
+        target_paths=targets,
         model=active_model,
         mode=args.mode,
         min_tier=args.min_tier,
         export_jsonl=not args.no_jsonl,
+        overwrite=args.overwrite,
+        deduplicate=not args.no_dedup,
+        bundle_dir=bundle_dir,
+        on_event=think_server.publish_event if think_server else None,
+        workers=effective_workers,
     )
+    elapsed = time.monotonic() - t0
+    cost_summary = get_think_cost_summary()
 
     print(f"\n{'=' * 70}")
-    print(f" PHASE 3 COMPLETE: Generated {len(generated_files)} <protocol>_think.json artifact(s)")
+    print(f" PHASE 3 COMPLETE: {len(generated_files)} <protocol>_think.json artifact(s) in {elapsed:.1f}s")
     print(f"{'=' * 70}")
     for path in generated_files:
         print(f"  -> {path}")
+    if bundle_dir:
+        print(f"\n  Bundle Manifest : {bundle_dir / 'MANIFEST.csv'}")
+        if not args.no_jsonl:
+            print(f"  SFT Dataset     : {bundle_dir / 'sft_train.jsonl'}")
+            if (bundle_dir / "dpo_pairs.jsonl").exists():
+                print(f"  DPO Pairs       : {bundle_dir / 'dpo_pairs.jsonl'}")
+    if cost_summary["calls"] > 0:
+        print(f"\n  PHASE 3 COST & TOKEN TELEMETRY ({cost_summary['model'] or active_model})")
+        print(f"  - LLM Calls         : {cost_summary['calls']}")
+        print(f"  - Prompt Tokens     : {cost_summary['prompt_tokens']:,} (cached: {cost_summary['cached_tokens']:,})")
+        print(f"  - Completion Tokens : {cost_summary['completion_tokens']:,}")
+        print(f"  - Total Tokens      : {cost_summary['total_tokens']:,}")
+        print(f"  - Total USD Cost    : ${cost_summary['cost_usd']:.5f}")
     print(f"{'=' * 70}\n")
+
+    if think_server:
+        if args.keep_alive != 0:
+            _serve_forever(think_server.url, keep_alive_seconds=args.keep_alive)
+        elif sys.stdin.isatty():
+            print(f"[THINK VIEWER] View synthesized <think> traces at: {think_server.url}")
+            try:
+                input("[THINK VIEWER] Press Enter to exit (server remains live until keypress)... ")
+            except (EOFError, KeyboardInterrupt):
+                pass
 
 
 if __name__ == "__main__":

@@ -5,11 +5,16 @@ Backtracking (Stanford s1 / OpenThoughts) to generate `<protocol>_think.json`
 inside each RFC directory alongside `<protocol>_trajectory.json` and `<protocol>.scm`.
 """
 
+import concurrent.futures
+import csv
 import datetime as dt
 import json
 import re
+import shutil
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import dspy
 import json_repair
@@ -43,11 +48,95 @@ TIER_RANK: Dict[str, int] = {
 
 SFT_SYSTEM_PROMPT: str = (
     "You are a formal methods expert specializing in MITRE CPSA 4.4.9. "
-    "Given an IETF RFC protocol specification, reason step-by-step inside <think>...</think> tags "
+    "Given a cryptographic protocol specification, reason step-by-step inside <think>...</think> tags "
     "about the participating principals, message algebra sorts, role traces, origination and "
-    "executability invariants, and 3-Point-of-View security preskeletons, then emit a formally "
+    "executability invariants, and Point-of-View and secrecy preskeletons, then emit a formally "
     "verifiable CPSA Scheme (.scm) specification."
 )
+
+# Thread-safe cumulative LLM cost & token telemetry for Phase 3 synthesis runs
+_THINK_COST_LOCK = threading.Lock()
+_THINK_COST_STATE: Dict[str, Any] = {
+    "model": "",
+    "calls": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cached_tokens": 0,
+    "total_tokens": 0,
+    "cost_usd": 0.0,
+}
+
+
+def reset_think_cost_ledger(model_name: str = "") -> None:
+    """Resets cumulative Phase 3 LLM token and USD cost telemetry."""
+    with _THINK_COST_LOCK:
+        _THINK_COST_STATE.update({
+            "model": model_name,
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "total_tokens": 0,
+            "cost_usd": 0.0,
+        })
+
+
+def record_think_llm_usage(response: Any, model_name: str) -> Dict[str, Any]:
+    """Records token usage and estimated USD cost for a Phase 3 LiteLLM completion."""
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, dict):
+        usage = response.get("usage")
+
+    def _as_int(v: Any) -> int:
+        if isinstance(v, bool):
+            return 0
+        if isinstance(v, (int, float)):
+            return max(0, int(v))
+        return 0
+
+    prompt_tok = 0
+    comp_tok = 0
+    cached_tok = 0
+    if usage is not None:
+        get_u = (lambda k: usage.get(k)) if isinstance(usage, dict) else (lambda k: getattr(usage, k, None))
+        prompt_tok = _as_int(get_u("prompt_tokens"))
+        comp_tok = _as_int(get_u("completion_tokens"))
+        details = get_u("prompt_tokens_details")
+        if details is not None:
+            cached_tok = _as_int(
+                details.get("cached_tokens") if isinstance(details, dict) else getattr(details, "cached_tokens", 0)
+            )
+        elif get_u("cache_read_input_tokens"):
+            cached_tok = _as_int(get_u("cache_read_input_tokens"))
+
+    from src.cost_tracker import GLOBAL_COST_TRACKER
+
+    p_rate, c_rate, cache_rate = GLOBAL_COST_TRACKER.get_model_rates(model_name)
+    uncached_prompt = max(0, prompt_tok - cached_tok)
+    call_cost = (uncached_prompt * p_rate) + (cached_tok * cache_rate) + (comp_tok * c_rate)
+
+    with _THINK_COST_LOCK:
+        if model_name:
+            _THINK_COST_STATE["model"] = model_name
+        _THINK_COST_STATE["calls"] += 1
+        _THINK_COST_STATE["prompt_tokens"] += prompt_tok
+        _THINK_COST_STATE["completion_tokens"] += comp_tok
+        _THINK_COST_STATE["cached_tokens"] += cached_tok
+        _THINK_COST_STATE["total_tokens"] += prompt_tok + comp_tok
+        _THINK_COST_STATE["cost_usd"] += call_cost
+
+    return {
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "cached_tokens": cached_tok,
+        "cost_usd": call_cost,
+    }
+
+
+def get_think_cost_summary() -> Dict[str, Any]:
+    """Returns a snapshot of cumulative Phase 3 LLM token and USD cost telemetry."""
+    with _THINK_COST_LOCK:
+        return dict(_THINK_COST_STATE)
 
 
 class CPSAHindsightReasoningSignature(dspy.Signature):
@@ -116,6 +205,78 @@ def _format_sexpr(term: Any) -> str:
     return str(term)
 
 
+def _clean_rfc_title(raw_title: Optional[str]) -> str:
+    """Strips internal scraper prefixes (`Protocol-Title:`, `(normative):`, `Source-Sections:`) and `#` headings."""
+    text = str(raw_title or "").strip()
+    if not text:
+        return "Unknown Protocol"
+    text = re.sub(r"(?i)^protocol-title:\s*", "", text)
+    text = re.sub(r"(?i)\s+source-sections:.*$", "", text)
+    text = re.sub(r"(?i)^\(normative\):\s*", "", text)
+    text = re.sub(r"^#+\s*", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or "Unknown Protocol"
+
+
+def _clean_spec_slice(raw_slice: Optional[str]) -> str:
+    """Removes internal corpus harvest header lines (`Document-ID:`, `Source-File: refrences/...`, etc.)
+    from the top of a specification slice before embedding it into SFT prompts.
+    """
+    text = str(raw_slice or "")
+    if not text.strip():
+        return ""
+    lines = text.splitlines()
+    header_key_re = re.compile(
+        r"^(?:Document-ID|Protocol-Title|Source-File|Source-Sections|Standards-Body|Distiller-Model|Paired-Stem)\s*:",
+        re.IGNORECASE,
+    )
+    idx = 0
+    # Strip contiguous leading metadata header block (within first 16 lines)
+    while idx < min(len(lines), 16):
+        stripped = lines[idx].strip()
+        if not stripped:
+            idx += 1
+            continue
+        if header_key_re.match(stripped):
+            idx += 1
+            continue
+        break
+    cleaned = "\n".join(lines[idx:]).lstrip("\n")
+    return cleaned if cleaned.strip() else text.strip()
+
+
+def _strip_archival_scm_headers(scm_text: Optional[str]) -> str:
+    """Strips post-hoc `;;; [...]` archival telemetry headers (`QUALITY-TIER`, `REALIZED-SHAPES`,
+    `SECRECY`, etc.) from `.scm` text used as SFT/DPO targets so the model never trains on oracle leakage.
+    """
+    text = str(scm_text or "").strip()
+    if not text:
+        return ""
+    lines = text.splitlines()
+    idx = 0
+    archival_re = re.compile(r"^\s*;;;\s*\[.*\]\s*$")
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or archival_re.match(lines[idx]):
+            idx += 1
+            continue
+        break
+    cleaned = "\n".join(lines[idx:]).strip()
+    return cleaned or text
+
+
+def _clean_compiler_diagnostic(diag: Optional[str], fallback: str = "compiler diagnostic") -> str:
+    """Extracts the first meaningful line of a compiler diagnostic and strips absolute host paths."""
+    if not diag:
+        return fallback
+    first_line = next((ln.strip() for ln in str(diag).splitlines() if ln.strip()), "")
+    if not first_line:
+        return fallback
+    cleaned = re.sub(r"^/[^\s:]+?\.(?:scm|txt|lsp|json)(?::\d+)*:\s*", "", first_line).strip()
+    cleaned = re.sub(r"^:\d+:\d+:\s*", "", cleaned).strip()
+    return cleaned or fallback
+
+
 def _extract_compiler_backtracking_summary(trajectory_data: Dict[str, Any]) -> str:
     """Extracts Stage 2, Stage 5, and Stage 6 pitfalls as forward-looking CPSA design self-checks."""
     lines: List[str] = []
@@ -129,19 +290,25 @@ def _extract_compiler_backtracking_summary(trajectory_data: Dict[str, Any]) -> s
 
     stage5 = trajectory_data.get("stage5_preflight_gate", {})
     for att in stage5.get("repair_attempts", []):
-        diag = att.get("parsed_diagnostic") or att.get("raw_stderr") or "roletran executability failure"
+        diag = _clean_compiler_diagnostic(
+            att.get("parsed_diagnostic") or att.get("raw_stderr"),
+            fallback="roletran executability failure",
+        )
         lines.append(
             f"- Backtracking self-check ('Wait—let me check role executability...'): if we are not careful, "
-            f"`{stage5.get('validator_binary', 'cpsa4roletran')}` would reject with `{diag.splitlines()[0]}`. "
+            f"`{stage5.get('validator_binary', 'cpsa4roletran')}` would reject with `{diag}`. "
             f"Explain how the role's `(inputs ...)` and key declarations avoid this error."
         )
 
     stage6 = trajectory_data.get("stage6_cpsa4_solver", {})
     for att in stage6.get("repair_attempts", []):
-        diag = att.get("parsed_diagnostic") or att.get("raw_stderr") or "cpsa4 solver failure"
+        diag = _clean_compiler_diagnostic(
+            att.get("parsed_diagnostic") or att.get("raw_stderr"),
+            fallback="cpsa4 solver failure",
+        )
         lines.append(
             f"- Backtracking self-check ('Hold on—let me check CPSA sort and origination rules...'): "
-            f"avoid `{diag.splitlines()[0]}` by ensuring sort and origination consistency across roles and skeletons."
+            f"avoid `{diag}` by ensuring sort and origination consistency across roles and skeletons."
         )
 
     if algebra == "diffie-hellman":
@@ -180,7 +347,8 @@ def compile_deterministic_reasoning_steps(trajectory_data: Dict[str, Any]) -> Sy
 
     final_out = trajectory_data.get("final_verified_output", {})
     final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast") or {}
-    herald_comment = final_ast.get("herald_comment", "")
+    herald_comment = (final_ast.get("herald_comment") or "").strip()
+    clean_title = _clean_rfc_title(rfc_title)
     roles = final_ast.get("roles", [])
     skeletons = final_ast.get("skeletons", [])
 
@@ -192,11 +360,11 @@ def compile_deterministic_reasoning_steps(trajectory_data: Dict[str, Any]) -> Sy
         else "Because the protocol relies on symmetric/asymmetric encryption, nonces, hashes, and signatures without "
         "Diffie-Hellman group exponentiation, we select the MITRE CPSA `basic` message algebra."
     )
+    scope_suffix = f" Scope note: {herald_comment}" if herald_comment else ""
     step1 = (
-        f"Let's analyze {rfc_id} ({rfc_title}), focusing on sections {', '.join(sections) or 'describing the core exchange'}. "
+        f"Let's analyze {rfc_id} ({clean_title}), focusing on sections {', '.join(sections) or 'describing the core exchange'}. "
         f"The interactive cryptographic exchange involves {len(roles)} primary roles ({', '.join(r.get('role_name', '') for r in roles) or ', '.join(principals)}). "
-        f"{algebra_rationale} "
-        f"Scope note: {herald_comment}"
+        f"{algebra_rationale}{scope_suffix}"
     ).strip()
 
     # Step 2: Principals & Variables
@@ -248,16 +416,42 @@ def compile_deterministic_reasoning_steps(trajectory_data: Dict[str, Any]) -> Sy
     stage5 = trajectory_data.get("stage5_preflight_gate", {})
     stage6 = trajectory_data.get("stage6_cpsa4_solver", {})
     for att in stage5.get("repair_attempts", []):
-        diag = att.get("parsed_diagnostic") or att.get("raw_stderr") or ""
+        diag = _clean_compiler_diagnostic(
+            att.get("parsed_diagnostic") or att.get("raw_stderr"),
+            fallback="an executability error",
+        )
+        diag_lower = diag.lower()
+        if "rndx" in diag_lower or "expt" in diag_lower or "expts must" in diag_lower:
+            remedy = (
+                "Each freshly generated DH exponent sent first in `(exp (gen) x)` must have sort `rndx` "
+                "with `(uniq-gen x)`, while received peer exponents must have sort `expt`."
+            )
+        elif "sort base" in diag_lower or "malformed base" in diag_lower:
+            remedy = (
+                "CPSA 4.4.9 deprecates sort `base`; we must model Diffie-Hellman public shares via "
+                "`(exp (gen) x)` over `rndx`/`expt` exponents instead."
+            )
+        elif "mesg" in diag_lower:
+            remedy = (
+                "Per MITRE CPSA Equation 10.1, encryption keys inside `(enc ...)` must have sort `skey` "
+                "or `akey`, never `mesg`."
+            )
+        else:
+            remedy = (
+                "We must ensure every received term can be destructured using keys already in scope "
+                "or declared in `(inputs ...)` without overlapping `(uniq-orig ...)` / `(uniq-gen ...)`."
+            )
         backtrack_notes.append(
             f"Wait—let me check pre-flight role executability (`{stage5.get('validator_binary', 'cpsa4roletran')}`): "
-            f"an initial formulation would trigger `{diag.splitlines()[0] if diag else 'an executability error'}`. "
-            f"We must ensure every received term can be destructured using keys already in scope or declared in `(inputs ...)`."
+            f"a naive formulation would trigger `{diag}`. {remedy}"
         )
     for att in stage6.get("repair_attempts", []):
-        diag = att.get("parsed_diagnostic") or att.get("raw_stderr") or ""
+        diag = _clean_compiler_diagnostic(
+            att.get("parsed_diagnostic") or att.get("raw_stderr"),
+            fallback="solver rejection",
+        )
         backtrack_notes.append(
-            f"Hold on—when `cpsa4` evaluates the search space, we must avoid `{diag.splitlines()[0] if diag else 'solver rejection'}` "
+            f"Hold on—when `cpsa4` evaluates the search space, we must avoid `{diag}` "
             f"by aligning sort declarations and origination assumptions across roles and skeletons."
         )
 
@@ -304,25 +498,20 @@ def compile_deterministic_reasoning_steps(trajectory_data: Dict[str, Any]) -> Sy
         strands_str = ", ".join(f"`(defstrandmax {s.get('role_name')})`" for s in skel.get("strands", []))
         listeners = [_format_sexpr(l) for l in skel.get("listeners", [])]
         non_orig = [_format_sexpr(n) for n in skel.get("non_originating", [])]
+        non_orig_clause = f" and `(non-orig {' '.join(non_orig)})`" if non_orig else ""
         if listeners:
             skel_notes.append(
-                f"Skeleton {idx + 1} ({s_desc}): instantiates {strands_str} with `(deflistener {' '.join(listeners)})` "
-                f"and `(non-orig {' '.join(non_orig)})` to test whether the penetrator can learn the secret."
+                f"Skeleton {idx + 1} ({s_desc}): instantiates {strands_str} with `(deflistener {' '.join(listeners)})`"
+                f"{non_orig_clause} to test whether the penetrator can learn the secret."
             )
         else:
             skel_notes.append(
-                f"Skeleton {idx + 1} ({s_desc}): pure participant POV instantiating {strands_str} with NO `deflistener` "
-                f"and `(non-orig {' '.join(non_orig)})` so `cpsa4` can realize multi-strand authenticated shapes."
+                f"Skeleton {idx + 1} ({s_desc}): pure participant POV instantiating {strands_str} with NO `deflistener`"
+                f"{non_orig_clause} so `cpsa4` can realize multi-strand authenticated shapes."
             )
     step5 = " ".join(skel_notes) if skel_notes else "We construct participant POV and secrecy preskeletons."
 
-    full_monologue = (
-        f"1. Protocol Scope & Message Algebra:\n{step1}\n\n"
-        f"2. Principal Roles & Variable Sort Mapping:\n{step2}\n\n"
-        f"3. Message Exchange Trace & Term Construction:\n{step3}\n\n"
-        f"4. Compiler Invariants & Self-Correction Checks:\n{step4}\n\n"
-        f"5. Point-of-View & Secrecy Preskeleton Formulation:\n{step5}"
-    )
+    full_monologue = "\n\n".join(p.strip() for p in (step1, step2, step3, step4, step5) if p.strip())
 
     return SynthesizedReasoningSteps(
         step1_protocol_and_algebra=step1,
@@ -359,67 +548,248 @@ def _sanitize_hindsight_leakage(text: str) -> str:
 
 
 def _compose_comprehensive_monologue(steps: SynthesizedReasoningSteps) -> str:
-    """Ensures full_thinking_monologue preserves all concrete variable mappings, sorts, and S-expression terms."""
-    if "(cat" in steps.full_thinking_monologue or "(enc" in steps.full_thinking_monologue or "(exp" in steps.full_thinking_monologue:
-        return steps.full_thinking_monologue
-    return (
-        f"1. Protocol Scope & Message Algebra:\n{steps.step1_protocol_and_algebra}\n\n"
-        f"2. Principal Roles & Variable Sort Mapping:\n{steps.step2_principals_and_variables}\n\n"
-        f"3. Message Exchange Trace & Term Construction:\n{steps.step3_message_flow_and_terms}\n\n"
-        f"4. Compiler Invariants & Self-Correction Checks:\n{steps.step4_compiler_backtracking_and_invariants}\n\n"
-        f"5. Point-of-View & Secrecy Preskeleton Formulation:\n{steps.step5_preskeleton_verdicts_and_goals}"
+    """Ensures full_thinking_monologue preserves complete variable mappings, sorts, and S-expression terms
+    without degrading into a short abbreviated summary of Steps 1–5.
+    """
+    parts = [
+        steps.step1_protocol_and_algebra.strip(),
+        steps.step2_principals_and_variables.strip(),
+        steps.step3_message_flow_and_terms.strip(),
+        steps.step4_compiler_backtracking_and_invariants.strip(),
+        steps.step5_preskeleton_verdicts_and_goals.strip(),
+    ]
+    steps_sum = sum(len(p) for p in parts)
+    monologue = steps.full_thinking_monologue.strip()
+    has_sexpr = any(
+        tok in monologue
+        for tok in ("(cat", "(enc", "(exp", "(hash", "(send", "(recv", "(vars", "(defrole")
     )
+    if has_sexpr and len(monologue) >= max(300, int(0.55 * steps_sum)):
+        return monologue
+    return "\n\n".join(p for p in parts if p)
+
+
+def _parse_think_synthesizer_json(raw_content: Optional[str]) -> Any:
+    """Safely parses JSON output from `<think>` synthesis LLMs without truncating when JSON
+    string fields themselves mention `<think>` or `</think>`.
+
+    Only strips a leading `<think>...</think>` prefix if the model emitted native reasoning
+    BEFORE the opening `{` (e.g., DeepSeek R1/V4 native reasoning preambles).
+    """
+    from src.prompt_loader import _unwrap_schema_envelope
+
+    text = (raw_content or "").strip()
+    if not text:
+        return {}
+
+    # Strip leading native <think>...</think> block ONLY if it precedes the JSON object
+    if text.lower().startswith("<think>"):
+        stripped_lead = re.sub(
+            r"\A\s*<think>.*?</think>\s*",
+            "",
+            text,
+            count=1,
+            flags=re.DOTALL | re.IGNORECASE,
+        ).strip()
+        if stripped_lead:
+            text = stripped_lead
+        else:
+            brace_idx = text.find("{")
+            if brace_idx != -1:
+                text = text[brace_idx:].strip()
+
+    # Strip outer markdown ```json ... ``` fences if present
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+
+    try:
+        return _unwrap_schema_envelope(json.loads(text))
+    except Exception:
+        first_brace = text.find("{")
+        last_brace = text.rfind("}")
+        if first_brace != -1 and last_brace > first_brace:
+            candidate = text[first_brace : last_brace + 1]
+            try:
+                return _unwrap_schema_envelope(json.loads(candidate))
+            except Exception:
+                return _unwrap_schema_envelope(json_repair.loads(candidate))
+        return _unwrap_schema_envelope(json_repair.loads(text))
 
 
 def synthesize_reasoning_steps_via_dspy_or_llm(
     trajectory_data: Dict[str, Any],
     model: Optional[str] = None,
+    allow_fallback: bool = True,
 ) -> Tuple[SynthesizedReasoningSteps, str]:
-    """Synthesizes `<think>` steps using DSPy / LiteLLM provider-agnostic routing, with deterministic fallback."""
+    """Synthesizes `<think>` steps via single-call LiteLLM structured JSON completion (with 3x
+    transient backoff retry and exact cost telemetry), secondary DSPy `JSONAdapter` fallback,
+    and optional deterministic AST compiler fallback.
+    """
     think_spec = load_prompt_spec(PROMPT_THINK_SYNTHESIZER)
     model_name = model or think_spec.model
     sampling_temp = think_spec.temperature if think_spec.temperature is not None else 0.2
     rfc_meta = trajectory_data.get("rfc_metadata", {})
     rfc_id = rfc_meta.get("rfc_id", "Unknown RFC")
-    rfc_title = rfc_meta.get("rfc_title", "Unknown Protocol")
+    rfc_title = _clean_rfc_title(rfc_meta.get("rfc_title"))
     principals = rfc_meta.get("participating_principals", [])
     sections = rfc_meta.get("selected_sections", [])
-    verbatim_slice = (
+    raw_slice = (
         rfc_meta.get("rfc_style_slice")
         or rfc_meta.get("debloated_rfc_slice")
         or rfc_meta.get("verbatim_rfc_slice", "")
     )
+    verbatim_slice = _clean_spec_slice(raw_slice)
 
     final_out = trajectory_data.get("final_verified_output", {})
     final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
-    final_scm = final_out.get("final_scm_with_header") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm") or ""
+    raw_scm = (
+        final_out.get("final_scm_with_header")
+        or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
+        or ""
+    )
+    final_scm_clean = _strip_archival_scm_headers(raw_scm)
 
     rfc_context_and_slice = (
-        f"RFC ID: {rfc_id}\n"
+        f"Protocol ID: {rfc_id}\n"
         f"Title: {rfc_title}\n"
         f"Participating Principals: {', '.join(principals)}\n"
         f"Selected Sections: {', '.join(sections)}\n\n"
-        f"Verbatim RFC Specification Slice:\n{verbatim_slice}"
+        f"Verbatim Protocol Specification Slice:\n{verbatim_slice}"
     )
     verified_scaffold = (
         f"Verified CPSA AST (JSON):\n{json.dumps(final_ast, indent=2)}\n\n"
-        f"Verified CPSA Scheme (.scm):\n{final_scm}"
+        f"Verified CPSA Scheme (.scm):\n{final_scm_clean}"
     )
     backtracking_history = _extract_compiler_backtracking_summary(trajectory_data)
 
-    llm_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
-        model_name,
-        temperature=sampling_temp,
-        max_tokens=think_spec.max_tokens,
+    # Primary path: Single-call LiteLLM JSON-schema completion with 3x transient retry + cost tracking
+    system_prompt = build_schema_system_prompt(
+        PROMPT_THINK_SYNTHESIZER,
+        SynthesizedReasoningSteps,
+    )
+    user_prompt = (
+        f"{rfc_context_and_slice}\n\n"
+        f"Compiler & Solver Backtracking Points to Include as Internal Self-Checks:\n{backtracking_history}\n\n"
+        f"Target Ground-Truth Scaffold (Arrive at these exact identifiers/terms via first-principles deduction "
+        f"without ever mentioning they were provided):\n{verified_scaffold}"
     )
 
-    # First attempt: DSPy CPSAHindsightThinkModule configured with provider-agnostic LM
+    effective_max_tokens = think_spec.max_tokens
+    use_json_mode = True
+    last_exc: Optional[Exception] = None
+    content_filter_refusal: Optional[str] = None
+    for attempt in range(3):
+        try:
+            logger.info(
+                "Synthesizing <think> reasoning trace for %s via %s (attempt %d/3)",
+                rfc_id,
+                model_name,
+                attempt + 1,
+            )
+            direct_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
+                model_name,
+                temperature=sampling_temp if attempt == 0 else min(0.5, sampling_temp + 0.15 * attempt),
+                max_tokens=effective_max_tokens,
+                json_mode=use_json_mode,
+            )
+            response = litellm.completion(
+                **direct_kwargs,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                timeout=think_spec.timeout,
+                num_retries=0,
+            )
+            usage_info = record_think_llm_usage(response, model_name=model_name)
+            logger.info(
+                "Synthesized <think> for %s (%d prompt + %d completion tok, $%.5f)",
+                rfc_id,
+                usage_info["prompt_tokens"],
+                usage_info["completion_tokens"],
+                usage_info["cost_usd"],
+            )
+            choice0 = response.choices[0]
+            finish_reason = getattr(choice0, "finish_reason", None)
+            psf = getattr(choice0.message, "provider_specific_fields", None) or {}
+            refusal_msg = getattr(choice0.message, "refusal", None) or (
+                psf.get("refusal") if isinstance(psf, dict) else None
+            )
+            if finish_reason == "content_filter" or refusal_msg:
+                content_filter_refusal = f"Provider refused request ({finish_reason or 'refusal'}): {refusal_msg or 'content_filter'}"
+                logger.error("Stopping retries for %s on %s: %s", rfc_id, model_name, content_filter_refusal)
+                break
+
+            raw_content = choice0.message.content
+            parsed = _parse_think_synthesizer_json(raw_content)
+
+            steps = SynthesizedReasoningSteps.model_validate(parsed)
+            steps.step1_protocol_and_algebra = _sanitize_hindsight_leakage(steps.step1_protocol_and_algebra)
+            steps.step2_principals_and_variables = _sanitize_hindsight_leakage(steps.step2_principals_and_variables)
+            steps.step3_message_flow_and_terms = _sanitize_hindsight_leakage(steps.step3_message_flow_and_terms)
+            steps.step4_compiler_backtracking_and_invariants = _sanitize_hindsight_leakage(
+                steps.step4_compiler_backtracking_and_invariants
+            )
+            steps.step5_preskeleton_verdicts_and_goals = _sanitize_hindsight_leakage(
+                steps.step5_preskeleton_verdicts_and_goals
+            )
+            steps.full_thinking_monologue = _sanitize_hindsight_leakage(steps.full_thinking_monologue)
+            steps.full_thinking_monologue = _compose_comprehensive_monologue(steps)
+            if len(steps.full_thinking_monologue) >= 120:
+                return steps, "dspy_hindsight_llm"
+            raise ValueError(f"Synthesized <think> monologue too short ({len(steps.full_thinking_monologue)} chars)")
+        except Exception as exc:
+            last_exc = exc
+            err_str = str(exc)
+            err_lower = err_str.lower()
+            if ("response_format" in err_lower or "json_object" in err_lower) and use_json_mode:
+                logger.warning("Disabling response_format json_mode for %s after provider error: %s", rfc_id, err_str[:160])
+                use_json_mode = False
+                continue
+            if "max_tokens" in err_lower and (effective_max_tokens or 65536) > 16384:
+                logger.warning("Capping max_tokens to 16384 for %s after provider cap error: %s", rfc_id, err_str[:160])
+                effective_max_tokens = 16384
+                continue
+            if attempt < 2:
+                backoff = 2.0 * (attempt + 1)
+                logger.warning(
+                    "LLM synthesis attempt %d/3 failed for %s (%s); retrying in %.1fs...",
+                    attempt + 1,
+                    rfc_id,
+                    err_str[:220],
+                    backoff,
+                )
+                time.sleep(backoff)
+
+    if content_filter_refusal:
+        if not allow_fallback:
+            raise RuntimeError(content_filter_refusal)
+        logger.warning(
+            "Provider refused %s (%s); falling back to deterministic AST compiler.",
+            rfc_id,
+            content_filter_refusal,
+        )
+        return compile_deterministic_reasoning_steps(trajectory_data), "deterministic_ast_compiler"
+
+    # Secondary fallback: DSPy CPSAHindsightThinkModule with JSONAdapter
     try:
-        logger.info("Synthesizing <think> reasoning trace for %s using DSPy module (%s)", rfc_id, model_name)
+        logger.warning(
+            "Direct JSON completion exhausted retries for %s (%s); trying DSPy JSONAdapter fallback...",
+            rfc_id,
+            last_exc,
+        )
+        llm_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
+            model_name,
+            temperature=sampling_temp,
+            max_tokens=effective_max_tokens,
+        )
         lm_params = {k: v for k, v in llm_kwargs.items() if k != "model"}
         dspy_lm = dspy.LM(model=llm_kwargs["model"], **lm_params)
         module = CPSAHindsightThinkModule()
-        with dspy.context(lm=dspy_lm):
+        adapter = dspy.JSONAdapter() if hasattr(dspy, "JSONAdapter") else None
+        ctx = dspy.context(lm=dspy_lm, adapter=adapter) if adapter else dspy.context(lm=dspy_lm)
+        with ctx:
             pred = module(
                 rfc_context_and_slice=rfc_context_and_slice,
                 target_cpsa_identifiers_and_terms=verified_scaffold,
@@ -440,60 +810,15 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
         steps.full_thinking_monologue = _compose_comprehensive_monologue(steps)
         if len(steps.full_thinking_monologue) >= 120:
             return steps, "dspy_hindsight_llm"
+        raise ValueError("DSPy fallback returned empty/short monologue")
     except Exception as dspy_exc:
-        logger.warning(
-            "DSPy adapter call for %s encountered (%s); attempting direct JSON-schema completion via LiteLLM...",
-            rfc_id,
-            dspy_exc,
-        )
-
-    # Second attempt: Direct LiteLLM JSON-schema completion using prompts/07_think_token_synthesizer.md
-    try:
-        system_prompt = build_schema_system_prompt(
-            PROMPT_THINK_SYNTHESIZER,
-            SynthesizedReasoningSteps,
-        )
-        user_prompt = (
-            f"{rfc_context_and_slice}\n\n"
-            f"Compiler & Solver Backtracking Points to Include as Internal Self-Checks:\n{backtracking_history}\n\n"
-            f"Target Ground-Truth Scaffold (Arrive at these exact identifiers/terms via first-principles deduction "
-            f"without ever mentioning they were provided):\n{verified_scaffold}"
-        )
-        direct_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
-            model_name,
-            temperature=sampling_temp,
-            max_tokens=think_spec.max_tokens,
-            json_mode=True,
-        )
-        response = litellm.completion(
-            **direct_kwargs,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            timeout=think_spec.timeout,
-        )
-        raw_content = response.choices[0].message.content
-        parsed = parse_llm_json(raw_content)
-
-        steps = SynthesizedReasoningSteps.model_validate(parsed)
-        steps.step1_protocol_and_algebra = _sanitize_hindsight_leakage(steps.step1_protocol_and_algebra)
-        steps.step2_principals_and_variables = _sanitize_hindsight_leakage(steps.step2_principals_and_variables)
-        steps.step3_message_flow_and_terms = _sanitize_hindsight_leakage(steps.step3_message_flow_and_terms)
-        steps.step4_compiler_backtracking_and_invariants = _sanitize_hindsight_leakage(
-            steps.step4_compiler_backtracking_and_invariants
-        )
-        steps.step5_preskeleton_verdicts_and_goals = _sanitize_hindsight_leakage(
-            steps.step5_preskeleton_verdicts_and_goals
-        )
-        steps.full_thinking_monologue = _sanitize_hindsight_leakage(steps.full_thinking_monologue)
-        steps.full_thinking_monologue = _compose_comprehensive_monologue(steps)
-        return steps, "dspy_hindsight_llm"
-    except Exception as llm_exc:
+        if not allow_fallback:
+            logger.error("LLM synthesis failed for %s (%s) with fallback disabled.", rfc_id, dspy_exc)
+            raise
         logger.warning(
             "LLM synthesis failed for %s (%s); falling back to deterministic AST + compiler trajectory compiler.",
             rfc_id,
-            llm_exc,
+            dspy_exc,
         )
         return compile_deterministic_reasoning_steps(trajectory_data), "deterministic_ast_compiler"
 
@@ -502,28 +827,33 @@ def _build_sft_and_dpo_records(
     trajectory_data: Dict[str, Any],
     thinking_block: str,
 ) -> Tuple[List[Dict[str, str]], List[DPOContrastivePair]]:
-    """Constructs the 3-turn SFT chat payload and extracts any compiler-rejected DPO contrastive pairs."""
+    """Constructs the clean 3-turn SFT chat payload (free of post-hoc solver headers and scraper noise)
+    and compiler-verified DPO contrastive pairs sharing identical `<think>` prefixes to prevent
+    length/format reward hacking.
+    """
     rfc_meta = trajectory_data.get("rfc_metadata", {})
     rfc_id = rfc_meta.get("rfc_id", "Unknown RFC")
-    rfc_title = rfc_meta.get("rfc_title", "Unknown Protocol")
-    verbatim_slice = (
+    rfc_title = _clean_rfc_title(rfc_meta.get("rfc_title"))
+    raw_slice = (
         rfc_meta.get("rfc_style_slice")
         or rfc_meta.get("debloated_rfc_slice")
         or rfc_meta.get("verbatim_rfc_slice", "")
     )
+    verbatim_slice = _clean_spec_slice(raw_slice)
 
     final_out = trajectory_data.get("final_verified_output", {})
-    final_scm = (
+    raw_final_scm = (
         final_out.get("final_scm_with_header")
         or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
         or ""
-    ).strip()
+    )
+    final_scm_clean = _strip_archival_scm_headers(raw_final_scm)
 
     user_message = (
         f"Synthesize a formally verified MITRE CPSA 4.4.9 specification for {rfc_id} ({rfc_title}) "
-        f"from the following verbatim RFC specification sections:\n\n{verbatim_slice}"
+        f"from the following protocol specification:\n\n{verbatim_slice}"
     )
-    chosen_completion = f"{thinking_block}\n\n{final_scm}"
+    chosen_completion = f"{thinking_block}\n\n{final_scm_clean}"
 
     prompt_messages = [
         {"role": "system", "content": SFT_SYSTEM_PROMPT},
@@ -540,10 +870,13 @@ def _build_sft_and_dpo_records(
     ):
         stage_obj = trajectory_data.get(stage_key, {})
         for att in stage_obj.get("repair_attempts", []):
-            rejected_scm = (att.get("rejected_scm") or "").strip()
-            if not rejected_scm or rejected_scm == final_scm:
+            rejected_scm_clean = _strip_archival_scm_headers(att.get("rejected_scm") or "")
+            if not rejected_scm_clean or rejected_scm_clean == final_scm_clean:
                 continue
-            diag = att.get("parsed_diagnostic") or att.get("raw_stderr") or "Compiler verification failure"
+            diag = _clean_compiler_diagnostic(
+                att.get("parsed_diagnostic") or att.get("raw_stderr"),
+                fallback="Compiler verification failure",
+            )
             dpo_pairs.append(
                 DPOContrastivePair(
                     stage=stage_label,
@@ -553,11 +886,193 @@ def _build_sft_and_dpo_records(
                     retrieved_chunk_ids=list(att.get("retrieved_chunk_ids", [])),
                     prompt_messages=prompt_messages,
                     chosen_response=chosen_completion,
-                    rejected_response=rejected_scm,
+                    rejected_response=f"{thinking_block}\n\n{rejected_scm_clean}",
                 )
             )
 
     return sft_messages, dpo_pairs
+
+
+def _resolve_index_trajectory_path(raw_path: str, index_dir: Path) -> Optional[Path]:
+    """Resolves a trajectory path from `metadata_index.json`, falling back to local
+    relative remapping when runs were copied from another machine (e.g. `/home/mariobx/...`).
+    """
+    if not raw_path:
+        return None
+    direct = Path(raw_path)
+    if direct.exists() and direct.is_file():
+        return direct.resolve()
+
+    # Fallback 1: <index_dir>/<protocol_folder>/<stem>_trajectory.json
+    if direct.parent.name and direct.name:
+        remapped_nested = index_dir / direct.parent.name / direct.name
+        if remapped_nested.exists() and remapped_nested.is_file():
+            return remapped_nested.resolve()
+
+    # Fallback 2: <index_dir>/<stem>_trajectory.json
+    if direct.name:
+        remapped_flat = index_dir / direct.name
+        if remapped_flat.exists() and remapped_flat.is_file():
+            return remapped_flat.resolve()
+
+    return None
+
+
+def _normalize_protocol_dedup_key(traj_data: Dict[str, Any], traj_path: Path) -> str:
+    """Computes a canonical protocol deduplication key across multi-run batches."""
+    rfc_meta = traj_data.get("rfc_metadata", {})
+    rfc_id = str(rfc_meta.get("rfc_id") or "").strip()
+    if rfc_id and rfc_id.lower() not in ("unknown rfc", "unknown", "none"):
+        return re.sub(r"[\s_-]+", "_", rfc_id.lower()).strip("_")
+    return re.sub(r"[\s_-]+", "_", traj_path.parent.name.lower()).strip("_")
+
+
+def _candidate_quality_score(traj_data: Dict[str, Any]) -> Tuple[int, int, int]:
+    """Scores a trajectory candidate for best-of-N deduplication:
+    (TIER_RANK, realized_shapes_count, -total_repairs).
+    """
+    tier = str(traj_data.get("quality_assessment", {}).get("quality_tier", "REJECTED")).upper()
+    tier_rank = TIER_RANK.get(tier, 0)
+    shapes = int(
+        traj_data.get("stage6_cpsa4_solver", {})
+        .get("shapes_analysis_from_shapes_txt", {})
+        .get("total_realized_shapes", 0)
+        or 0
+    )
+    s5_repairs = len(traj_data.get("stage5_preflight_gate", {}).get("repair_attempts", []) or [])
+    s6_repairs = len(traj_data.get("stage6_cpsa4_solver", {}).get("repair_attempts", []) or [])
+    return (tier_rank, shapes, -(s5_repairs + s6_repairs))
+
+
+def discover_trajectories(
+    target_paths: List[Path],
+    min_tier: str = "BRONZE",
+    deduplicate: bool = True,
+) -> List[Tuple[Path, Optional[Path]]]:
+    """Discovers `<protocol>_trajectory.json` files across one or more run directories,
+    `metadata_index.json` files, RFC directories, or individual trajectory files.
+
+    Handles stale remote paths inside `metadata_index.json` by remapping relative to the
+    local run directory and merging with recursive `*_trajectory.json` discovery.
+    Filters by `min_tier` and optionally deduplicates across targets by canonical protocol ID,
+    keeping the highest-scoring `(TIER_RANK, shapes_count, -total_repairs)` candidate.
+    """
+    min_rank = TIER_RANK.get(min_tier.upper(), 2)
+    raw_candidates: List[Tuple[Path, Optional[Path]]] = []
+    seen_paths: set = set()
+
+    def _add_candidate(traj_file: Path, root: Optional[Path]) -> None:
+        resolved = traj_file.resolve()
+        if resolved not in seen_paths and resolved.is_file():
+            seen_paths.add(resolved)
+            raw_candidates.append((resolved, root.resolve() if root else None))
+
+    for raw_target in target_paths:
+        target = Path(raw_target).resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"Target path does not exist: {target}")
+
+        if target.is_file():
+            if target.name == "metadata_index.json":
+                root = target.parent
+                try:
+                    idx_data = json.loads(target.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Failed reading %s (%s); falling back to directory scan.", target, exc)
+                    idx_data = {}
+                for raw_p in idx_data.get("metadata_json_files", []):
+                    resolved = _resolve_index_trajectory_path(str(raw_p), root)
+                    if resolved:
+                        _add_candidate(resolved, root)
+                for disk_traj in sorted(root.rglob("*_trajectory.json")):
+                    _add_candidate(disk_traj, root)
+            elif target.name.endswith("_trajectory.json"):
+                _add_candidate(target, target.parent.parent)
+            else:
+                raise ValueError(
+                    f"Unsupported file target: {target}. Provide a *_trajectory.json or metadata_index.json."
+                )
+        elif target.is_dir():
+            index_candidate = target / "metadata_index.json"
+            if index_candidate.exists():
+                root = target
+                try:
+                    idx_data = json.loads(index_candidate.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Failed reading %s (%s); falling back to directory scan.", index_candidate, exc)
+                    idx_data = {}
+                for raw_p in idx_data.get("metadata_json_files", []):
+                    resolved = _resolve_index_trajectory_path(str(raw_p), root)
+                    if resolved:
+                        _add_candidate(resolved, root)
+                for disk_traj in sorted(root.rglob("*_trajectory.json")):
+                    _add_candidate(disk_traj, root)
+            else:
+                direct_trajs = sorted(target.glob("*_trajectory.json"))
+                if direct_trajs:
+                    # Single protocol directory
+                    inferred_root = (
+                        target.parent
+                        if (target.parent / "metadata_index.json").exists()
+                        else target
+                    )
+                    for disk_traj in direct_trajs:
+                        _add_candidate(disk_traj, inferred_root)
+                else:
+                    for disk_traj in sorted(target.rglob("*_trajectory.json")):
+                        _add_candidate(disk_traj, target)
+
+    filtered: List[Tuple[Path, Optional[Path], Dict[str, Any]]] = []
+    for traj_path, root in raw_candidates:
+        try:
+            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Skipping unreadable trajectory file %s: %s", traj_path, exc)
+            continue
+
+        tier = str(traj_data.get("quality_assessment", {}).get("quality_tier", "REJECTED")).upper()
+        if TIER_RANK.get(tier, 0) < min_rank:
+            logger.info("Skipping %s (quality_tier=%s < min_tier=%s)", traj_path.name, tier, min_tier)
+            continue
+        filtered.append((traj_path, root, traj_data))
+
+    if not deduplicate:
+        return [(traj_path, root) for traj_path, root, _ in filtered]
+
+    # Deduplicate by canonical protocol key while preserving first-seen order
+    best_by_key: Dict[str, Tuple[Tuple[int, int, int], Path, Optional[Path]]] = {}
+    ordered_keys: List[str] = []
+    for traj_path, root, traj_data in filtered:
+        key = _normalize_protocol_dedup_key(traj_data, traj_path)
+        score = _candidate_quality_score(traj_data)
+        if key not in best_by_key:
+            ordered_keys.append(key)
+            best_by_key[key] = (score, traj_path, root)
+        elif score > best_by_key[key][0]:
+            logger.info(
+                "Deduplicating '%s': upgrading to %s (score=%s > %s)",
+                key,
+                traj_path,
+                score,
+                best_by_key[key][0],
+            )
+            best_by_key[key] = (score, traj_path, root)
+
+    return [(best_by_key[k][1], best_by_key[k][2]) for k in ordered_keys]
+
+
+def _can_reuse_existing_think(think_json_path: Path, mode: str, overwrite: bool) -> bool:
+    """Returns True if an existing valid `<stem>_think.json` should be reused instead of regenerated."""
+    if overwrite or not think_json_path.exists():
+        return False
+    try:
+        existing = ThinkArtifactBundle.model_validate_json(think_json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    # If explicitly requesting LLM synthesis, upgrade deterministic stubs instead of skipping them
+    if mode == "llm" and existing.synthesis_mode == "deterministic_ast_compiler":
+        return False
+    return True
 
 
 def update_metadata_index_with_think_file(
@@ -583,16 +1098,91 @@ def update_metadata_index_with_think_file(
 
     think_abs = str(think_json_path.resolve())
     traj_abs = str(trajectory_json_path.resolve())
+    traj_rel_sig = (trajectory_json_path.parent.name, trajectory_json_path.name)
 
     if think_abs not in index_data["think_json_files"]:
         index_data["think_json_files"].append(think_abs)
 
     for run_entry in index_data.get("runs", []):
-        if run_entry.get("metadata_json_file") == traj_abs:
+        entry_meta = run_entry.get("metadata_json_file") or ""
+        entry_path = Path(entry_meta) if entry_meta else None
+        if entry_meta == traj_abs or (
+            entry_path is not None and (entry_path.parent.name, entry_path.name) == traj_rel_sig
+        ):
             run_entry["think_json_file"] = think_abs
 
     index_path.write_text(json.dumps(index_data, indent=2), encoding="utf-8")
     return index_path
+
+
+def materialize_protocol_bundle(
+    rfc_dir: Path,
+    think_json_path: Optional[Path],
+    bundle_root: Path,
+    folder_name: Optional[str] = None,
+) -> Path:
+    """Copies every artifact for a single protocol (`.scm`, `*_shapes.*`, `.xhtml`, `.txt`,
+    `*_trajectory.json`, `*_think.json`, `verbatim_slice.txt`, `initial_ast.json`,
+    `intake_checkpoint.json`, `events.jsonl`, `run.log`, `Makefile`, `cpsa4.mk`,
+    `cpsa4prolog.pl`, `Make4.hs`, `*_slices/`) into `<bundle_root>/<folder_name>/`.
+    """
+    rfc_dir = rfc_dir.resolve()
+    bundle_root = bundle_root.resolve()
+    dest_dir = (bundle_root / (folder_name or rfc_dir.name)).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if dest_dir != rfc_dir:
+        for item in rfc_dir.iterdir():
+            if item.name == ".git":
+                continue
+            target_item = dest_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, target_item, dirs_exist_ok=True)
+            elif item.is_file():
+                shutil.copy2(item, target_item)
+
+    if think_json_path and think_json_path.exists():
+        resolved_think = think_json_path.resolve()
+        dest_think = dest_dir / resolved_think.name
+        if resolved_think != dest_think.resolve():
+            shutil.copy2(resolved_think, dest_think)
+
+    return dest_dir
+
+
+def _render_chatml_training_text(sft_messages: List[Dict[str, str]]) -> str:
+    """Renders 3-turn SFT messages into the exact full ChatML training text sequence."""
+    blocks: List[str] = []
+    for msg in sft_messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        blocks.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+    return "\n".join(blocks) + "\n"
+
+
+def _write_companion_training_files(dest_dir: Path, stem: str, bundle_dict: Dict[str, Any]) -> None:
+    """Writes standalone per-protocol `<stem>_train.txt` (full ChatML training stream)
+    and `<stem>_sft.jsonl` (single-record SFT JSONL) right inside the protocol directory.
+    """
+    sft_messages = bundle_dict.get("sft_messages") or []
+    if not sft_messages:
+        return
+
+    train_txt_path = dest_dir / f"{stem}_train.txt"
+    train_txt_path.write_text(_render_chatml_training_text(sft_messages), encoding="utf-8")
+
+    sft_record = {
+        "run_id": bundle_dict.get("run_id", ""),
+        "rfc_id": bundle_dict.get("rfc_id", ""),
+        "protocol_name": bundle_dict.get("protocol_name", stem),
+        "algebra": bundle_dict.get("algebra", "basic"),
+        "quality_tier": bundle_dict.get("quality_tier", ""),
+        "synthesis_mode": bundle_dict.get("synthesis_mode", ""),
+        "synthesis_model": bundle_dict.get("synthesis_model") or "",
+        "messages": sft_messages,
+    }
+    sft_jsonl_path = dest_dir / f"{stem}_sft.jsonl"
+    sft_jsonl_path.write_text(json.dumps(sft_record) + "\n", encoding="utf-8")
 
 
 def generate_think_for_trajectory(
@@ -600,27 +1190,59 @@ def generate_think_for_trajectory(
     model: Optional[str] = None,
     mode: str = "auto",
     run_root_dir: Optional[Path] = None,
+    overwrite: bool = False,
+    output_dir: Optional[Path] = None,
 ) -> Path:
     """Reads `<protocol>_trajectory.json`, synthesizes `<think>` tokens, writes `<protocol>_think.json`
-    in the same RFC directory, and updates `metadata_index.json` if present.
+    (plus `<protocol>_train.txt` and `<protocol>_sft.jsonl`) into `output_dir` (default: same RFC directory),
+    and updates `metadata_index.json` if present. Reuses existing valid `<protocol>_think.json` unless
+    `overwrite=True` (or `mode == "llm"` upgrading a `deterministic_ast_compiler` artifact).
     """
     trajectory_json_path = trajectory_json_path.resolve()
     if not trajectory_json_path.exists():
         raise FileNotFoundError(f"Trajectory JSON not found: {trajectory_json_path}")
 
-    trajectory_data = json.loads(trajectory_json_path.read_text(encoding="utf-8"))
     rfc_dir = trajectory_json_path.parent
+    dest_dir = output_dir.resolve() if output_dir else rfc_dir
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
     stem = re.sub(r"_trajectory$", "", trajectory_json_path.stem)
-    think_json_path = rfc_dir / f"{stem}_think.json"
+    think_json_path = dest_dir / f"{stem}_think.json"
     scm_filename = f"{stem}.scm"
+
+    if _can_reuse_existing_think(think_json_path, mode=mode, overwrite=overwrite):
+        logger.info("Reusing existing <think> artifact at %s (skip-existing)", think_json_path)
+        if not (dest_dir / f"{stem}_train.txt").exists() or not (dest_dir / f"{stem}_sft.jsonl").exists():
+            try:
+                existing_dict = json.loads(think_json_path.read_text(encoding="utf-8"))
+                _write_companion_training_files(dest_dir, stem, existing_dict)
+            except Exception:
+                pass
+        if output_dir is None:
+            effective_run_root = run_root_dir or rfc_dir.parent
+            update_metadata_index_with_think_file(
+                run_root_dir=effective_run_root,
+                trajectory_json_path=trajectory_json_path,
+                think_json_path=think_json_path,
+            )
+        return think_json_path
+
+    trajectory_data = json.loads(trajectory_json_path.read_text(encoding="utf-8"))
 
     if mode == "deterministic":
         reasoning_steps = compile_deterministic_reasoning_steps(trajectory_data)
         synthesis_mode = "deterministic_ast_compiler"
+        effective_model = "deterministic"
     else:
         reasoning_steps, synthesis_mode = synthesize_reasoning_steps_via_dspy_or_llm(
             trajectory_data=trajectory_data,
             model=model,
+            allow_fallback=(mode != "llm"),
+        )
+        effective_model = (
+            "deterministic"
+            if synthesis_mode == "deterministic_ast_compiler"
+            else (model or load_prompt_spec(PROMPT_THINK_SYNTHESIZER).model)
         )
 
     thinking_block = f"<think>\n{reasoning_steps.full_thinking_monologue.strip()}\n</think>"
@@ -635,11 +1257,12 @@ def generate_think_for_trajectory(
         run_id=trajectory_data.get("run_id", f"{stem}_{now_utc}"),
         timestamp_utc=now_utc,
         rfc_id=rfc_meta.get("rfc_id", "Unknown RFC"),
-        rfc_title=rfc_meta.get("rfc_title", "Unknown Protocol"),
+        rfc_title=_clean_rfc_title(rfc_meta.get("rfc_title")),
         protocol_name=rfc_meta.get("protocol_name", stem),
         algebra=rfc_meta.get("algebra", "basic"),
         quality_tier=quality_tier,
         synthesis_mode=synthesis_mode,
+        synthesis_model=effective_model,
         source_trajectory_file=trajectory_json_path.name,
         target_scm_file=scm_filename,
         reasoning_steps=reasoning_steps,
@@ -648,25 +1271,313 @@ def generate_think_for_trajectory(
         dpo_contrastive_pairs=dpo_pairs,
     )
 
+    bundle_dict = bundle.model_dump()
     think_json_path.write_text(
-        json.dumps(bundle.model_dump(), indent=2),
+        json.dumps(bundle_dict, indent=2),
         encoding="utf-8",
     )
+    _write_companion_training_files(dest_dir, stem, bundle_dict)
     logger.info(
-        "Wrote <think> artifact (%s, mode=%s, dpo_pairs=%d) to %s",
+        "Wrote <think> artifact (%s, mode=%s, model=%s, dpo_pairs=%d) to %s",
         quality_tier,
         synthesis_mode,
+        effective_model,
         len(dpo_pairs),
         think_json_path,
     )
 
-    effective_run_root = run_root_dir or rfc_dir.parent
-    update_metadata_index_with_think_file(
-        run_root_dir=effective_run_root,
-        trajectory_json_path=trajectory_json_path,
-        think_json_path=think_json_path,
-    )
+    if output_dir is None:
+        effective_run_root = run_root_dir or rfc_dir.parent
+        update_metadata_index_with_think_file(
+            run_root_dir=effective_run_root,
+            trajectory_json_path=trajectory_json_path,
+            think_json_path=think_json_path,
+        )
     return think_json_path
+
+
+def process_targets(
+    target_paths: List[Path],
+    model: Optional[str] = None,
+    mode: str = "auto",
+    min_tier: str = "BRONZE",
+    export_jsonl: bool = True,
+    overwrite: bool = False,
+    deduplicate: bool = True,
+    bundle_dir: Optional[Path] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    workers: int = 1,
+) -> List[Path]:
+    """Processes one or more run directories, `metadata_index.json` files, RFC directories,
+    or `*_trajectory.json` files with optional multi-threaded concurrency and per-protocol
+    fault isolation.
+
+    When `bundle_dir` is provided, materializes a self-contained directory per protocol
+    containing EVERY source run artifact plus `<protocol>_think.json`, `<protocol>_train.txt`,
+    and `<protocol>_sft.jsonl`, and writes top-level `MANIFEST.csv`, `sft_train.jsonl`, and
+    `dpo_pairs.jsonl` into `bundle_dir` without mutating raw historical run directories.
+    """
+    reset_think_cost_ledger(model or "")
+    discovered = discover_trajectories(
+        target_paths=target_paths,
+        min_tier=min_tier,
+        deduplicate=deduplicate,
+    )
+
+    bundle_root = Path(bundle_dir).resolve() if bundle_dir else None
+    if bundle_root:
+        bundle_root.mkdir(parents=True, exist_ok=True)
+
+    def _emit(payload: Dict[str, Any]) -> None:
+        if on_event is not None:
+            try:
+                on_event(payload)
+            except Exception as exc:
+                logger.debug("on_event callback error: %s", exc)
+
+    _emit({
+        "type": "batch_started",
+        "total": len(discovered),
+        "mode": mode,
+        "model": model,
+        "min_tier": min_tier,
+        "workers": max(1, int(workers)),
+        "bundle_dir": str(bundle_root) if bundle_root else None,
+    })
+
+    # Pre-assign deterministic folder names before dispatching concurrent workers
+    work_items: List[Tuple[int, Path, Optional[Path], str, Optional[Path]]] = []
+    used_folder_names: set = set()
+    unique_run_roots: set = set()
+    for idx, (traj_path, run_root_dir) in enumerate(discovered, start=1):
+        if run_root_dir:
+            unique_run_roots.add(run_root_dir)
+        rfc_dir = traj_path.parent
+        stem = re.sub(r"_trajectory$", "", traj_path.stem)
+        if bundle_root:
+            folder_name = rfc_dir.name
+            if folder_name in used_folder_names:
+                disambig = run_root_dir.name if run_root_dir else stem
+                folder_name = f"{folder_name}__{disambig}"
+                if folder_name in used_folder_names:
+                    folder_name = f"{folder_name}__{idx}"
+            used_folder_names.add(folder_name)
+            dest_dir: Optional[Path] = bundle_root / folder_name
+        else:
+            folder_name = rfc_dir.name
+            dest_dir = None
+        work_items.append((idx, traj_path, run_root_dir, folder_name, dest_dir))
+
+    progress_lock = threading.Lock()
+    completed_counter = {"ok": 0, "failed": 0}
+    index_lock = threading.Lock()
+
+    def _process_one(
+        item: Tuple[int, Path, Optional[Path], str, Optional[Path]]
+    ) -> Optional[Dict[str, Any]]:
+        idx, traj_path, run_root_dir, folder_name, dest_dir = item
+        rfc_dir = traj_path.parent
+        stem = re.sub(r"_trajectory$", "", traj_path.stem)
+        try:
+            if bundle_root and dest_dir is not None:
+                dest_think_candidate = dest_dir / f"{stem}_think.json"
+                src_think_candidate = rfc_dir / f"{stem}_think.json"
+                reused = _can_reuse_existing_think(dest_think_candidate, mode=mode, overwrite=overwrite)
+                if not reused and _can_reuse_existing_think(src_think_candidate, mode=mode, overwrite=overwrite):
+                    reused = True
+
+                materialize_protocol_bundle(
+                    rfc_dir=rfc_dir,
+                    think_json_path=src_think_candidate if (reused and not dest_think_candidate.exists()) else None,
+                    bundle_root=bundle_root,
+                    folder_name=folder_name,
+                )
+                think_path = generate_think_for_trajectory(
+                    trajectory_json_path=traj_path,
+                    model=model,
+                    mode=mode,
+                    run_root_dir=None,
+                    overwrite=overwrite,
+                    output_dir=dest_dir,
+                )
+                effective_dir = dest_dir
+            else:
+                src_think_candidate = rfc_dir / f"{stem}_think.json"
+                reused = _can_reuse_existing_think(src_think_candidate, mode=mode, overwrite=overwrite)
+                with index_lock:
+                    think_path = generate_think_for_trajectory(
+                        trajectory_json_path=traj_path,
+                        model=model,
+                        mode=mode,
+                        run_root_dir=run_root_dir,
+                        overwrite=overwrite,
+                    )
+                effective_dir = rfc_dir
+
+            think_data = json.loads(think_path.read_text(encoding="utf-8"))
+            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+            shapes_count = int(
+                traj_data.get("stage6_cpsa4_solver", {})
+                .get("shapes_analysis_from_shapes_txt", {})
+                .get("total_realized_shapes", 0)
+                or 0
+            )
+            shapes_xhtml = next(iter(sorted(effective_dir.glob("*_shapes.xhtml"))), None)
+            scm_file = effective_dir / f"{stem}.scm"
+
+            sft_rec = {
+                "run_id": think_data["run_id"],
+                "rfc_id": think_data["rfc_id"],
+                "protocol_name": think_data["protocol_name"],
+                "algebra": think_data["algebra"],
+                "quality_tier": think_data["quality_tier"],
+                "synthesis_mode": think_data.get("synthesis_mode", ""),
+                "synthesis_model": think_data.get("synthesis_model") or "",
+                "folder_name": folder_name,
+                "messages": think_data["sft_messages"],
+            }
+            dpo_recs = [
+                {
+                    "run_id": think_data["run_id"],
+                    "rfc_id": think_data["rfc_id"],
+                    "protocol_name": think_data["protocol_name"],
+                    "quality_tier": think_data["quality_tier"],
+                    "folder_name": folder_name,
+                    **pair,
+                }
+                for pair in think_data.get("dpo_contrastive_pairs", [])
+            ]
+            manifest_row = {
+                "folder_name": folder_name,
+                "rfc_id": think_data["rfc_id"],
+                "rfc_title": think_data["rfc_title"],
+                "protocol_name": think_data["protocol_name"],
+                "algebra": think_data["algebra"],
+                "quality_tier": think_data["quality_tier"],
+                "synthesis_mode": think_data.get("synthesis_mode", ""),
+                "synthesis_model": think_data.get("synthesis_model") or "",
+                "shapes_count": shapes_count,
+                "dpo_pairs_count": len(dpo_recs),
+                "scm_file": scm_file.name if scm_file.exists() else "",
+                "shapes_xhtml_file": shapes_xhtml.name if shapes_xhtml else "",
+                "trajectory_file": traj_path.name,
+                "think_file": think_path.name,
+                "train_file": f"{stem}_train.txt",
+                "source_dir": str(rfc_dir),
+            }
+
+            with progress_lock:
+                completed_counter["ok"] += 1
+                done_now = completed_counter["ok"] + completed_counter["failed"]
+
+            _emit({
+                "type": "item_completed",
+                "index": done_now,
+                "total": len(work_items),
+                "folder_name": folder_name,
+                "rfc_id": think_data["rfc_id"],
+                "rfc_title": think_data["rfc_title"],
+                "protocol_name": think_data["protocol_name"],
+                "algebra": think_data["algebra"],
+                "quality_tier": think_data["quality_tier"],
+                "synthesis_mode": think_data.get("synthesis_mode", ""),
+                "synthesis_model": think_data.get("synthesis_model") or "",
+                "reused": reused,
+                "dpo_pairs_count": len(dpo_recs),
+                "think_path": str(think_path),
+                "protocol_dir": str(effective_dir),
+            })
+
+            return {
+                "idx": idx,
+                "think_path": think_path,
+                "sft_rec": sft_rec,
+                "dpo_recs": dpo_recs,
+                "manifest_row": manifest_row,
+            }
+        except Exception as exc:
+            logger.error("Failed synthesizing <think> for %s (%s): %s", folder_name, traj_path.name, exc)
+            with progress_lock:
+                completed_counter["failed"] += 1
+                done_now = completed_counter["ok"] + completed_counter["failed"]
+            _emit({
+                "type": "item_failed",
+                "index": done_now,
+                "total": len(work_items),
+                "folder_name": folder_name,
+                "trajectory_file": traj_path.name,
+                "error": str(exc),
+            })
+            return None
+
+    effective_workers = max(1, int(workers))
+    results_ordered: List[Optional[Dict[str, Any]]] = []
+    if effective_workers == 1 or len(work_items) <= 1:
+        for wi in work_items:
+            results_ordered.append(_process_one(wi))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
+            future_map = {pool.submit(_process_one, wi): wi[0] for wi in work_items}
+            by_idx: Dict[int, Optional[Dict[str, Any]]] = {}
+            for fut in concurrent.futures.as_completed(future_map):
+                wi_idx = future_map[fut]
+                by_idx[wi_idx] = fut.result()
+            results_ordered = [by_idx.get(wi[0]) for wi in work_items]
+
+    generated_think_files: List[Path] = []
+    sft_records: List[Dict[str, Any]] = []
+    dpo_records: List[Dict[str, Any]] = []
+    manifest_rows: List[Dict[str, Any]] = []
+
+    for res in results_ordered:
+        if not res:
+            continue
+        generated_think_files.append(res["think_path"])
+        sft_records.append(res["sft_rec"])
+        dpo_records.extend(res["dpo_recs"])
+        manifest_rows.append(res["manifest_row"])
+
+    # Determine export root for MANIFEST.csv, sft_train.jsonl, and dpo_pairs.jsonl
+    export_root: Optional[Path] = bundle_root
+    if export_root is None and len(unique_run_roots) == 1:
+        export_root = next(iter(unique_run_roots))
+
+    if bundle_root and manifest_rows:
+        manifest_path = bundle_root / "MANIFEST.csv"
+        fieldnames = list(manifest_rows[0].keys())
+        with open(manifest_path, "w", encoding="utf-8", newline="") as mf:
+            writer = csv.DictWriter(mf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(manifest_rows)
+        logger.info("Exported %d protocol rows to %s", len(manifest_rows), manifest_path)
+
+    if export_jsonl and export_root and generated_think_files:
+        sft_jsonl_path = export_root / "sft_train.jsonl"
+        with open(sft_jsonl_path, "w", encoding="utf-8") as sft_f:
+            for rec in sft_records:
+                sft_f.write(json.dumps(rec) + "\n")
+        logger.info("Exported %d SFT records to %s", len(sft_records), sft_jsonl_path)
+
+        if dpo_records:
+            dpo_jsonl_path = export_root / "dpo_pairs.jsonl"
+            with open(dpo_jsonl_path, "w", encoding="utf-8") as dpo_f:
+                for rec in dpo_records:
+                    dpo_f.write(json.dumps(rec) + "\n")
+            logger.info("Exported %d DPO contrastive pairs to %s", len(dpo_records), dpo_jsonl_path)
+
+    cost_summary = get_think_cost_summary()
+    _emit({
+        "type": "batch_completed",
+        "total": len(generated_think_files),
+        "failed": completed_counter["failed"],
+        "sft_count": len(sft_records),
+        "dpo_count": len(dpo_records),
+        "cost_usd": cost_summary["cost_usd"],
+        "bundle_dir": str(bundle_root) if bundle_root else None,
+        "export_root": str(export_root) if export_root else None,
+    })
+
+    return generated_think_files
 
 
 def process_run_directory(
@@ -675,92 +1586,25 @@ def process_run_directory(
     mode: str = "auto",
     min_tier: str = "BRONZE",
     export_jsonl: bool = True,
+    overwrite: bool = False,
+    deduplicate: bool = True,
+    bundle_dir: Optional[Path] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    workers: int = 1,
 ) -> List[Path]:
     """Processes a timestamped run directory (via `metadata_index.json`), an RFC directory,
     or a single `<protocol>_trajectory.json` file, generating `<protocol>_think.json` files
     and optional consolidated `sft_train.jsonl` / `dpo_pairs.jsonl` datasets.
     """
-    target_path = target_path.resolve()
-    min_rank = TIER_RANK.get(min_tier.upper(), 2)
-    trajectory_files: List[Path] = []
-    run_root_dir: Optional[Path] = None
-
-    if target_path.is_file():
-        if target_path.name == "metadata_index.json":
-            run_root_dir = target_path.parent
-            idx_data = json.loads(target_path.read_text(encoding="utf-8"))
-            trajectory_files = [Path(p) for p in idx_data.get("metadata_json_files", []) if Path(p).exists()]
-        elif target_path.name.endswith("_trajectory.json"):
-            trajectory_files = [target_path]
-            run_root_dir = target_path.parent.parent
-        else:
-            raise ValueError(f"Unsupported file target: {target_path}. Provide a *_trajectory.json or metadata_index.json.")
-    elif target_path.is_dir():
-        index_candidate = target_path / "metadata_index.json"
-        if index_candidate.exists():
-            run_root_dir = target_path
-            idx_data = json.loads(index_candidate.read_text(encoding="utf-8"))
-            trajectory_files = [Path(p) for p in idx_data.get("metadata_json_files", []) if Path(p).exists()]
-        else:
-            trajectory_files = sorted(target_path.rglob("*_trajectory.json"))
-            run_root_dir = target_path
-    else:
-        raise FileNotFoundError(f"Target path does not exist: {target_path}")
-
-    generated_think_files: List[Path] = []
-    sft_records: List[Dict[str, Any]] = []
-    dpo_records: List[Dict[str, Any]] = []
-
-    for traj_path in trajectory_files:
-        try:
-            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("Skipping unreadable trajectory file %s: %s", traj_path, exc)
-            continue
-
-        tier = traj_data.get("quality_assessment", {}).get("quality_tier", "REJECTED")
-        if TIER_RANK.get(tier.upper(), 0) < min_rank:
-            logger.info("Skipping %s (quality_tier=%s < min_tier=%s)", traj_path.name, tier, min_tier)
-            continue
-
-        think_path = generate_think_for_trajectory(
-            trajectory_json_path=traj_path,
-            model=model,
-            mode=mode,
-            run_root_dir=run_root_dir,
-        )
-        generated_think_files.append(think_path)
-
-        think_data = json.loads(think_path.read_text(encoding="utf-8"))
-        sft_records.append({
-            "run_id": think_data["run_id"],
-            "rfc_id": think_data["rfc_id"],
-            "protocol_name": think_data["protocol_name"],
-            "algebra": think_data["algebra"],
-            "quality_tier": think_data["quality_tier"],
-            "messages": think_data["sft_messages"],
-        })
-        for pair in think_data.get("dpo_contrastive_pairs", []):
-            dpo_records.append({
-                "run_id": think_data["run_id"],
-                "rfc_id": think_data["rfc_id"],
-                "protocol_name": think_data["protocol_name"],
-                "quality_tier": think_data["quality_tier"],
-                **pair,
-            })
-
-    if export_jsonl and run_root_dir and generated_think_files:
-        sft_jsonl_path = run_root_dir / "sft_train.jsonl"
-        with open(sft_jsonl_path, "w", encoding="utf-8") as sft_f:
-            for rec in sft_records:
-                sft_f.write(json.dumps(rec) + "\n")
-        logger.info("Exported %d SFT records to %s", len(sft_records), sft_jsonl_path)
-
-        if dpo_records:
-            dpo_jsonl_path = run_root_dir / "dpo_pairs.jsonl"
-            with open(dpo_jsonl_path, "w", encoding="utf-8") as dpo_f:
-                for rec in dpo_records:
-                    dpo_f.write(json.dumps(rec) + "\n")
-            logger.info("Exported %d DPO contrastive pairs to %s", len(dpo_records), dpo_jsonl_path)
-
-    return generated_think_files
+    return process_targets(
+        target_paths=[target_path],
+        model=model,
+        mode=mode,
+        min_tier=min_tier,
+        export_jsonl=export_jsonl,
+        overwrite=overwrite,
+        deduplicate=deduplicate,
+        bundle_dir=bundle_dir,
+        on_event=on_event,
+        workers=workers,
+    )

@@ -1,16 +1,27 @@
 """Unit and integration tests for Phase 3 Hindsight Reasoning (<think>) Synthesizer."""
 
+import asyncio
+import csv
 import json
 from pathlib import Path
 from unittest.mock import patch
 
+from aiohttp.test_utils import TestClient, TestServer
+
 from src.generate_think.think_schema import SynthesizedReasoningSteps, ThinkArtifactBundle
 from src.generate_think.dspy_think_synthesizer import (
+    _clean_rfc_title,
+    _clean_spec_slice,
+    _parse_think_synthesizer_json,
     _sanitize_hindsight_leakage,
+    _strip_archival_scm_headers,
     compile_deterministic_reasoning_steps,
+    discover_trajectories,
     generate_think_for_trajectory,
     process_run_directory,
+    process_targets,
 )
+from src.visualizer.think_server import ThinkVisualizerServer
 
 
 def _sample_trajectory_dict() -> dict:
@@ -172,12 +183,19 @@ def _sample_trajectory_dict() -> dict:
 
 def test_deterministic_reasoning_compiler_and_hindsight_sanitizer():
     traj = _sample_trajectory_dict()
+    traj["final_verified_output"]["final_ast"]["herald_comment"] = None
+    traj["stage5_preflight_gate"]["repair_attempts"][0]["parsed_diagnostic"] = (
+        "/home/mariobx/RFC-LLM/output/run_1/rfc9999/test_proto.scm:10:57: Received term cannot be fully destructured"
+    )
     steps = compile_deterministic_reasoning_steps(traj)
     assert isinstance(steps, SynthesizedReasoningSteps)
     assert "RFC 9999" in steps.step1_protocol_and_algebra
+    assert "Scope note: None" not in steps.step1_protocol_and_algebra
     assert "`n` (sort `text`)" in steps.step2_principals_and_variables
     assert "(send ch (enc n k))" in steps.step3_message_flow_and_terms
     assert "Wait—let me check pre-flight role executability" in steps.step4_compiler_backtracking_and_invariants
+    assert "/home/mariobx" not in steps.full_thinking_monologue
+    assert "Received term cannot be fully destructured" in steps.step4_compiler_backtracking_and_invariants
 
     leaked = "<think>Looking at the provided AST and in the given final_scm, we use basic.</think>"
     cleaned = _sanitize_hindsight_leakage(leaked)
@@ -239,12 +257,264 @@ def test_process_run_directory_creates_think_json_and_updates_metadata_index(tmp
     assert bundle.thinking_block.endswith("\n</think>")
     assert len(bundle.sft_messages) == 3
     assert bundle.sft_messages[2]["content"].startswith("<think>\n")
-    assert ";;; [RFC-ID: RFC 9999]" in bundle.sft_messages[2]["content"]
+    # Post-hoc archival headers must be stripped from SFT assistant targets to prevent oracle leakage
+    assert ";;; [RFC-ID:" not in bundle.sft_messages[2]["content"]
+    assert "(defprotocol test_proto basic ...)" in bundle.sft_messages[2]["content"]
     assert len(bundle.dpo_contrastive_pairs) == 1
     assert bundle.dpo_contrastive_pairs[0].stage == "stage5_roletran"
+    # DPO pairs share identical <think> prefix to avoid length/format reward hacking
+    assert bundle.dpo_contrastive_pairs[0].rejected_response.startswith(bundle.thinking_block)
+    assert "(defprotocol test_proto basic (defrole init ...))" in bundle.dpo_contrastive_pairs[0].rejected_response
+    assert (rfc_dir / "test_proto_train.txt").exists()
+    assert (rfc_dir / "test_proto_sft.jsonl").exists()
 
     updated_index = json.loads(index_path.read_text(encoding="utf-8"))
     assert str(think_path.resolve()) in updated_index["think_json_files"]
     assert updated_index["runs"][0]["think_json_file"] == str(think_path.resolve())
     assert (run_dir / "sft_train.jsonl").exists()
     assert (run_dir / "dpo_pairs.jsonl").exists()
+
+
+def test_stale_remote_metadata_index_paths_are_remapped_and_updated(tmp_path: Path):
+    run_dir = tmp_path / "run_2026-11-18_11-43-55"
+    rfc_dir = run_dir / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_dict(), indent=2), encoding="utf-8")
+
+    # Simulate pulled run from remote box with stale /home/mariobx/... absolute paths
+    remote_traj = "/home/mariobx/RFC-LLM/output/run_2026-11-18_11-43-55/rfc9999/test_proto_trajectory.json"
+    index_path = run_dir / "metadata_index.json"
+    index_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "run_directory": "/home/mariobx/RFC-LLM/output/run_2026-11-18_11-43-55",
+                "metadata_json_files": [remote_traj],
+                "runs": [
+                    {
+                        "rfc_id": "RFC 9999",
+                        "protocol_name": "test_proto",
+                        "quality_tier": "GOLD",
+                        "metadata_json_file": remote_traj,
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    discovered = discover_trajectories([run_dir], min_tier="SILVER")
+    assert len(discovered) == 1
+    assert discovered[0][0] == traj_path.resolve()
+
+    think_files = process_run_directory(run_dir, mode="deterministic", min_tier="SILVER")
+    assert len(think_files) == 1
+    assert think_files[0] == (rfc_dir / "test_proto_think.json").resolve()
+
+    updated_index = json.loads(index_path.read_text(encoding="utf-8"))
+    assert updated_index["runs"][0]["think_json_file"] == str(think_files[0])
+
+
+def test_skip_existing_reuse_and_llm_upgrade_from_deterministic(tmp_path: Path):
+    rfc_dir = tmp_path / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_dict(), indent=2), encoding="utf-8")
+
+    # First pass generates deterministic artifact
+    first_path = generate_think_for_trajectory(traj_path, mode="deterministic", overwrite=False)
+    assert first_path.exists()
+
+    # Second deterministic pass with overwrite=False reuses without calling compiler again
+    with patch(
+        "src.generate_think.dspy_think_synthesizer.compile_deterministic_reasoning_steps",
+        side_effect=AssertionError("Should reuse existing deterministic artifact"),
+    ):
+        reused_path = generate_think_for_trajectory(traj_path, mode="deterministic", overwrite=False)
+        assert reused_path == first_path
+
+    # Explicit mode="llm" MUST upgrade an existing deterministic stub even with overwrite=False
+    fake_steps = compile_deterministic_reasoning_steps(_sample_trajectory_dict())
+    with patch(
+        "src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
+        return_value=(fake_steps, "dspy_hindsight_llm"),
+    ) as mock_llm:
+        upgraded_path = generate_think_for_trajectory(traj_path, mode="llm", overwrite=False)
+        assert mock_llm.call_count == 1
+        upgraded_bundle = ThinkArtifactBundle.model_validate_json(upgraded_path.read_text(encoding="utf-8"))
+        assert upgraded_bundle.synthesis_mode == "dspy_hindsight_llm"
+
+    # Subsequent mode="llm" with overwrite=False now reuses the LLM artifact
+    with patch(
+        "src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
+        side_effect=AssertionError("Should reuse existing LLM artifact"),
+    ):
+        reused_llm = generate_think_for_trajectory(traj_path, mode="llm", overwrite=False)
+        assert reused_llm == upgraded_path
+
+
+def test_multi_run_deduplication_and_self_contained_bundle_export(tmp_path: Path):
+    run_a = tmp_path / "run_a"
+    run_b = tmp_path / "run_b"
+    proto_a = run_a / "rfc9999"
+    proto_b = run_b / "rfc9999"
+    proto_a.mkdir(parents=True)
+    proto_b.mkdir(parents=True)
+
+    # run_a has SILVER (lower tier), run_b has GOLD (higher tier) + full companion artifacts
+    traj_silver = _sample_trajectory_dict()
+    traj_silver["quality_assessment"]["quality_tier"] = "SILVER"
+    (proto_a / "test_proto_trajectory.json").write_text(json.dumps(traj_silver), encoding="utf-8")
+
+    traj_gold = _sample_trajectory_dict()
+    traj_gold["quality_assessment"]["quality_tier"] = "GOLD"
+    # Verify modern string KB section/example IDs validate alongside legacy integer chunk IDs
+    traj_gold["stage5_preflight_gate"]["repair_attempts"][0]["retrieved_chunk_ids"] = [
+        "01_core_rules/07_compiler_diagnostics.md#rndx",
+        "03_examples_scm/dh_group_sig.scm",
+        114,
+    ]
+    (proto_b / "test_proto_trajectory.json").write_text(json.dumps(traj_gold), encoding="utf-8")
+    (proto_b / "test_proto.scm").write_text(";;; [RFC-ID: RFC 9999]\n(defprotocol test_proto basic)\n", encoding="utf-8")
+    (proto_b / "test_proto_shapes.xhtml").write_text("<html><body><svg></svg></body></html>", encoding="utf-8")
+    (proto_b / "test_proto.xhtml").write_text("<html><body>full</body></html>", encoding="utf-8")
+    (proto_b / "verbatim_slice.txt").write_text("2. Protocol Handshake\nInit -> Resp", encoding="utf-8")
+    (proto_b / "events.jsonl").write_text('{"event_type":"test"}\n', encoding="utf-8")
+    (proto_b / "run.log").write_text("INFO verified\n", encoding="utf-8")
+    (proto_b / "Makefile").write_text("all:\n\techo ok\n", encoding="utf-8")
+    slices_dir = proto_b / "rfc9999_slices"
+    slices_dir.mkdir()
+    (slices_dir / "rfc9999__rfc_style.txt").write_text("RFC-style distilled text", encoding="utf-8")
+
+    bundle_dir = tmp_path / "final_bundle"
+    events = []
+    think_files = process_targets(
+        target_paths=[run_a, run_b],
+        mode="deterministic",
+        min_tier="SILVER",
+        bundle_dir=bundle_dir,
+        deduplicate=True,
+        on_event=events.append,
+    )
+
+    assert len(think_files) == 1
+    bundled_proto_dir = bundle_dir / "rfc9999"
+    assert think_files[0] == (bundled_proto_dir / "test_proto_think.json").resolve()
+    assert (bundled_proto_dir / "test_proto.scm").exists()
+    assert (bundled_proto_dir / "test_proto_shapes.xhtml").exists()
+    assert (bundled_proto_dir / "test_proto.xhtml").exists()
+    assert (bundled_proto_dir / "verbatim_slice.txt").exists()
+    assert (bundled_proto_dir / "events.jsonl").exists()
+    assert (bundled_proto_dir / "run.log").exists()
+    assert (bundled_proto_dir / "Makefile").exists()
+    assert (bundled_proto_dir / "test_proto_train.txt").exists()
+    assert (bundled_proto_dir / "test_proto_sft.jsonl").exists()
+    assert (bundled_proto_dir / "rfc9999_slices" / "rfc9999__rfc_style.txt").exists()
+
+    # Source run directories stay clean when bundling into dedicated bundle_dir
+    assert not (proto_b / "test_proto_think.json").exists()
+
+    # Check top-level MANIFEST.csv, sft_train.jsonl, and dpo_pairs.jsonl
+    manifest_rows = list(csv.DictReader((bundle_dir / "MANIFEST.csv").open(encoding="utf-8")))
+    assert len(manifest_rows) == 1
+    assert manifest_rows[0]["quality_tier"] == "GOLD"
+    assert manifest_rows[0]["scm_file"] == "test_proto.scm"
+    assert manifest_rows[0]["shapes_xhtml_file"] == "test_proto_shapes.xhtml"
+    assert (bundle_dir / "sft_train.jsonl").exists()
+    assert (bundle_dir / "dpo_pairs.jsonl").exists()
+    assert any(e.get("type") == "item_completed" for e in events)
+    assert any(e.get("type") == "batch_completed" for e in events)
+
+
+def test_think_visualizer_server_endpoints(tmp_path: Path):
+    proto_dir = tmp_path / "bundle" / "rfc9999"
+    proto_dir.mkdir(parents=True)
+    traj_path = proto_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_dict(), indent=2), encoding="utf-8")
+    (proto_dir / "test_proto.scm").write_text(";;; [RFC-ID: RFC 9999]\n(defprotocol test_proto basic)\n", encoding="utf-8")
+    shapes_xhtml = proto_dir / "test_proto_shapes.xhtml"
+    shapes_xhtml.write_text("<html><body><div id='t1'>Shape</div></body></html>", encoding="utf-8")
+
+    generate_think_for_trajectory(traj_path, mode="deterministic")
+
+    server = ThinkVisualizerServer(target_dirs=[tmp_path / "bundle"])
+
+    async def _exercise():
+        async with TestClient(TestServer(server.app)) as client:
+            resp_root = await client.get("/")
+            assert resp_root.status == 200
+            html_body = await resp_root.text()
+            assert "RFC-LLM Think" in html_body
+            assert "Full Training File" in html_body
+
+            resp_items = await client.get("/api/think/items")
+            assert resp_items.status == 200
+            payload = await resp_items.json()
+            assert payload["total_items"] == 1
+            assert payload["with_think_count"] == 1
+            item_id = payload["items"][0]["item_id"]
+
+            resp_detail = await client.get(f"/api/think/item/{item_id}")
+            assert resp_detail.status == 200
+            detail = await resp_detail.json()
+            assert detail["rfc_id"] == "RFC 9999"
+            assert detail["thinking_block"].startswith("<think>")
+            assert "<|im_start|>assistant\n<think>" in detail["training_file_text"]
+            assert detail["assistant_target_text"].startswith("<think>")
+            assert "defprotocol test_proto" in detail["scm_code"]
+            assert detail["shapes_xhtml_url"] is not None
+            assert len(detail["directory_files"]) >= 4
+
+            # Authorized XHTML artifact serves with jumpToHash fragment fix injected
+            resp_art = await client.get(detail["shapes_xhtml_url"])
+            assert resp_art.status == 200
+            xhtml_body = await resp_art.text()
+            assert "jumpToHash" in xhtml_body
+
+            # Path traversal outside authorized directory is forbidden
+            resp_forbidden = await client.get("/api/think/artifact?path=/etc/passwd")
+            assert resp_forbidden.status == 403
+
+    asyncio.run(_exercise())
+
+
+def test_sft_hygiene_helpers_and_think_aware_json_parser():
+    assert _clean_rfc_title("Protocol-Title: (normative): GBA-Push UE registration Source-Sections: ALL") == "GBA-Push UE registration"
+    assert _clean_rfc_title("#  The Double Ratchet Algorithm") == "The Double Ratchet Algorithm"
+
+    dirty_slice = (
+        "Document-ID: 3GPP-TS-33.223\n"
+        "Protocol-Title: GBA Push\n"
+        "Source-File: refrences/global_standards/3gpp.txt\n\n"
+        "5. GBA-Push Procedure\nUE receives GPI from NAF."
+    )
+    cleaned_slice = _clean_spec_slice(dirty_slice)
+    assert "Source-File" not in cleaned_slice
+    assert "refrences/" not in cleaned_slice
+    assert cleaned_slice.startswith("5. GBA-Push Procedure")
+
+    annotated_scm = (
+        ";;; [RFC-ID: RFC 9999]\n"
+        ";;; [QUALITY-TIER: GOLD | REALIZED-SHAPES: 11 | SECRECY: SECRECY_PROVED]\n"
+        '(herald "Test")\n(defprotocol test basic)\n'
+    )
+    clean_scm = _strip_archival_scm_headers(annotated_scm)
+    assert "REALIZED-SHAPES" not in clean_scm
+    assert clean_scm.startswith('(herald "Test")')
+
+    # JSON whose string field literally mentions </think> must NOT be truncated!
+    embedded = json.dumps({
+        "step1_protocol_and_algebra": "basic",
+        "step5_preskeleton_verdicts_and_goals": "Close </think> before emitting (herald ...).",
+    })
+    parsed_embedded = _parse_think_synthesizer_json(embedded)
+    assert parsed_embedded["step1_protocol_and_algebra"] == "basic"
+    assert "</think>" in parsed_embedded["step5_preskeleton_verdicts_and_goals"]
+
+    # Leading native DeepSeek <think>...</think> BEFORE the JSON object must be stripped cleanly
+    prefixed = '<think>internal scratchpad</think>\n```json\n{"step1_protocol_and_algebra": "dh"}\n```'
+    parsed_prefixed = _parse_think_synthesizer_json(prefixed)
+    assert parsed_prefixed["step1_protocol_and_algebra"] == "dh"
