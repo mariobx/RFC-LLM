@@ -9,6 +9,8 @@ import concurrent.futures
 import csv
 import datetime as dt
 import json
+import os
+import random
 import re
 import shutil
 import threading
@@ -137,6 +139,53 @@ def get_think_cost_summary() -> Dict[str, Any]:
     """Returns a snapshot of cumulative Phase 3 LLM token and USD cost telemetry."""
     with _THINK_COST_LOCK:
         return dict(_THINK_COST_STATE)
+
+
+_LAST_FAILED_JOBS_LOCK = threading.Lock()
+_LAST_FAILED_JOBS: List[Dict[str, Any]] = []
+
+
+def get_last_failed_jobs() -> List[Dict[str, Any]]:
+    """Returns a snapshot of unresolved failed protocol jobs from the most recent batch."""
+    with _LAST_FAILED_JOBS_LOCK:
+        return [dict(item) for item in _LAST_FAILED_JOBS]
+
+
+def _set_last_failed_jobs(items: List[Dict[str, Any]]) -> None:
+    with _LAST_FAILED_JOBS_LOCK:
+        _LAST_FAILED_JOBS.clear()
+        _LAST_FAILED_JOBS.extend(dict(item) for item in items)
+
+
+def _compute_retry_backoff(err_str: str, attempt: int) -> float:
+    """Computes jittered exponential backoff to avoid lockstep thundering-herd retries
+    when running multiple concurrent worker pools against a shared API key.
+    """
+    err_lower = (err_str or "").lower()
+    rate_or_transient_markers = (
+        "429",
+        "rate",
+        "ratelimit",
+        "too many",
+        "502",
+        "503",
+        "504",
+        "overloaded",
+        "timeout",
+        "timed out",
+        "connection",
+    )
+    if any(marker in err_lower for marker in rate_or_transient_markers):
+        return min(60.0, 6.0 * (2 ** attempt)) + random.uniform(0.5, 4.0)
+    return min(20.0, 2.0 * (attempt + 1)) + random.uniform(0.25, 1.5)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Atomically writes JSON to `path` via a sibling temporary file + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 class CPSAHindsightReasoningSignature(dspy.Signature):
@@ -784,7 +833,7 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
                 effective_max_tokens = 16384
                 continue
             if attempt < 2:
-                backoff = 2.0 * (attempt + 1)
+                backoff = _compute_retry_backoff(err_str, attempt)
                 logger.warning(
                     "LLM synthesis attempt %d/3 failed for %s (%s); retrying in %.1fs...",
                     attempt + 1,
@@ -1339,17 +1388,22 @@ def process_targets(
     bundle_dir: Optional[Path] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     workers: int = 1,
+    max_rounds: int = 3,
+    retry_cooldown_seconds: float = 5.0,
 ) -> List[Path]:
     """Processes one or more run directories, `metadata_index.json` files, RFC directories,
-    or `*_trajectory.json` files with optional multi-threaded concurrency and per-protocol
-    fault isolation.
+    or `*_trajectory.json` files with multi-threaded concurrency, per-protocol fault isolation,
+    automatic multi-wave failed-job queue draining, and live `job_status.json` / `failed_jobs.json`
+    ledgers on disk.
 
     When `bundle_dir` is provided, materializes a self-contained directory per protocol
     containing EVERY source run artifact plus `<protocol>_think.json`, `<protocol>_train.txt`,
-    and `<protocol>_sft.jsonl`, and writes top-level `MANIFEST.csv`, `sft_train.jsonl`, and
-    `dpo_pairs.jsonl` into `bundle_dir` without mutating raw historical run directories.
+    and `<protocol>_sft.jsonl`, and writes top-level `MANIFEST.csv`, `sft_train.jsonl`,
+    `dpo_pairs.jsonl`, `job_status.json`, and `failed_jobs.json` into `bundle_dir` without
+    mutating raw historical run directories.
     """
     reset_think_cost_ledger(model or "")
+    _set_last_failed_jobs([])
     discovered = discover_trajectories(
         target_paths=target_paths,
         min_tier=min_tier,
@@ -1367,13 +1421,17 @@ def process_targets(
             except Exception as exc:
                 logger.debug("on_event callback error: %s", exc)
 
+    effective_workers = max(1, int(workers))
+    effective_max_rounds = max(1, int(max_rounds))
+
     _emit({
         "type": "batch_started",
         "total": len(discovered),
         "mode": mode,
         "model": model,
         "min_tier": min_tier,
-        "workers": max(1, int(workers)),
+        "workers": effective_workers,
+        "max_rounds": effective_max_rounds,
         "bundle_dir": str(bundle_root) if bundle_root else None,
     })
 
@@ -1400,12 +1458,53 @@ def process_targets(
             dest_dir = None
         work_items.append((idx, traj_path, run_root_dir, folder_name, dest_dir))
 
+    ledger_root: Optional[Path] = bundle_root
+    if ledger_root is None and len(unique_run_roots) == 1:
+        ledger_root = next(iter(unique_run_roots))
+
     progress_lock = threading.Lock()
-    completed_counter = {"ok": 0, "failed": 0}
     index_lock = threading.Lock()
+    succeeded_by_idx: Dict[int, Dict[str, Any]] = {}
+    failed_by_idx: Dict[int, Dict[str, Any]] = {}
+    reused_counter = {"count": 0}
+    last_wave_ran = 1
+
+    def _sync_ledgers(current_wave: int, state: str = "running") -> None:
+        if ledger_root is None or not ledger_root.exists():
+            return
+        permanent_failures = sum(1 for item in failed_by_idx.values() if item.get("permanent"))
+        pending_count = (
+            0
+            if state != "running"
+            else max(0, len(work_items) - len(succeeded_by_idx) - permanent_failures)
+        )
+        status_payload = {
+            "state": state,
+            "model": model or "",
+            "mode": mode,
+            "wave": current_wave,
+            "max_rounds": effective_max_rounds,
+            "workers": effective_workers,
+            "total_queued": len(work_items),
+            "succeeded": len(succeeded_by_idx),
+            "reused": reused_counter["count"],
+            "pending": pending_count,
+            "failed": len(failed_by_idx),
+            "updated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        failed_list = [failed_by_idx[k] for k in sorted(failed_by_idx)]
+        try:
+            _atomic_write_json(ledger_root / "job_status.json", status_payload)
+            _atomic_write_json(ledger_root / "failed_jobs.json", failed_list)
+        except Exception as exc:
+            logger.debug("Unable to write job ledger files in %s: %s", ledger_root, exc)
+
+    with progress_lock:
+        _sync_ledgers(1, "running")
 
     def _process_one(
-        item: Tuple[int, Path, Optional[Path], str, Optional[Path]]
+        item: Tuple[int, Path, Optional[Path], str, Optional[Path]],
+        wave: int,
     ) -> Optional[Dict[str, Any]]:
         idx, traj_path, run_root_dir, folder_name, dest_dir = item
         rfc_dir = traj_path.parent
@@ -1498,14 +1597,29 @@ def process_targets(
                 "source_dir": str(rfc_dir),
             }
 
+            result_dict = {
+                "idx": idx,
+                "think_path": think_path,
+                "sft_rec": sft_rec,
+                "dpo_recs": dpo_recs,
+                "manifest_row": manifest_row,
+            }
+
             with progress_lock:
-                completed_counter["ok"] += 1
-                done_now = completed_counter["ok"] + completed_counter["failed"]
+                succeeded_by_idx[idx] = result_dict
+                failed_by_idx.pop(idx, None)
+                if reused:
+                    reused_counter["count"] += 1
+                succeeded_now = len(succeeded_by_idx)
+                failed_now = len(failed_by_idx)
+                _sync_ledgers(wave, "running")
 
             _emit({
                 "type": "item_completed",
-                "index": done_now,
+                "index": succeeded_now,
                 "total": len(work_items),
+                "wave": wave,
+                "failed_count": failed_now,
                 "folder_name": folder_name,
                 "rfc_id": think_data["rfc_id"],
                 "rfc_title": think_data["rfc_title"],
@@ -1520,41 +1634,95 @@ def process_targets(
                 "protocol_dir": str(effective_dir),
             })
 
-            return {
-                "idx": idx,
-                "think_path": think_path,
-                "sft_rec": sft_rec,
-                "dpo_recs": dpo_recs,
-                "manifest_row": manifest_row,
-            }
+            return result_dict
         except Exception as exc:
-            logger.error("Failed synthesizing <think> for %s (%s): %s", folder_name, traj_path.name, exc)
+            err_msg = str(exc)
+            err_lower = err_msg.lower()
+            is_permanent = "content_filter" in err_lower or "provider refused request" in err_lower
+            logger.error(
+                "Wave %d/%d failed synthesizing <think> for %s (%s): %s",
+                wave,
+                effective_max_rounds,
+                folder_name,
+                traj_path.name,
+                err_msg,
+            )
             with progress_lock:
-                completed_counter["failed"] += 1
-                done_now = completed_counter["ok"] + completed_counter["failed"]
+                prev_attempts = int(failed_by_idx.get(idx, {}).get("attempts", 0))
+                failed_by_idx[idx] = {
+                    "idx": idx,
+                    "folder_name": folder_name,
+                    "trajectory_file": traj_path.name,
+                    "trajectory_path": str(traj_path),
+                    "wave": wave,
+                    "attempts": prev_attempts + 1,
+                    "permanent": is_permanent,
+                    "last_error": err_msg,
+                    "updated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                }
+                done_now = len(succeeded_by_idx) + len(failed_by_idx)
+                failed_now = len(failed_by_idx)
+                _sync_ledgers(wave, "running")
             _emit({
                 "type": "item_failed",
                 "index": done_now,
                 "total": len(work_items),
+                "wave": wave,
+                "failed_count": failed_now,
                 "folder_name": folder_name,
                 "trajectory_file": traj_path.name,
-                "error": str(exc),
+                "permanent": is_permanent,
+                "error": err_msg,
             })
             return None
 
-    effective_workers = max(1, int(workers))
-    results_ordered: List[Optional[Dict[str, Any]]] = []
-    if effective_workers == 1 or len(work_items) <= 1:
-        for wi in work_items:
-            results_ordered.append(_process_one(wi))
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
-            future_map = {pool.submit(_process_one, wi): wi[0] for wi in work_items}
-            by_idx: Dict[int, Optional[Dict[str, Any]]] = {}
-            for fut in concurrent.futures.as_completed(future_map):
-                wi_idx = future_map[fut]
-                by_idx[wi_idx] = fut.result()
-            results_ordered = [by_idx.get(wi[0]) for wi in work_items]
+    for wave in range(1, effective_max_rounds + 1):
+        pending_items = [
+            wi
+            for wi in work_items
+            if wi[0] not in succeeded_by_idx and not failed_by_idx.get(wi[0], {}).get("permanent")
+        ]
+        if not pending_items:
+            break
+        last_wave_ran = wave
+        if wave > 1:
+            wave_workers = max(1, (effective_workers + 1) // 2)
+            cooldown = min(30.0, float(retry_cooldown_seconds) * (wave - 1))
+            logger.warning(
+                "Queue drain wave %d/%d: retrying %d failed protocol(s) with %d worker(s) after %.1fs cooldown...",
+                wave,
+                effective_max_rounds,
+                len(pending_items),
+                wave_workers,
+                cooldown,
+            )
+            if cooldown > 0:
+                time.sleep(cooldown)
+            _emit({
+                "type": "retry_wave_started",
+                "wave": wave,
+                "max_rounds": effective_max_rounds,
+                "pending": len(pending_items),
+                "workers": wave_workers,
+            })
+        else:
+            wave_workers = effective_workers
+
+        if wave_workers == 1 or len(pending_items) <= 1:
+            for wi in pending_items:
+                _process_one(wi, wave)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=wave_workers) as pool:
+                futures = [pool.submit(_process_one, wi, wave) for wi in pending_items]
+                for fut in concurrent.futures.as_completed(futures):
+                    fut.result()
+
+    results_ordered: List[Optional[Dict[str, Any]]] = [succeeded_by_idx.get(wi[0]) for wi in work_items]
+    final_failed_jobs = [failed_by_idx[k] for k in sorted(failed_by_idx)]
+    _set_last_failed_jobs(final_failed_jobs)
+    final_state = "completed" if not final_failed_jobs else "completed_with_failures"
+    with progress_lock:
+        _sync_ledgers(last_wave_ran, final_state)
 
     generated_think_files: List[Path] = []
     sft_records: List[Dict[str, Any]] = []
@@ -1601,7 +1769,8 @@ def process_targets(
     _emit({
         "type": "batch_completed",
         "total": len(generated_think_files),
-        "failed": completed_counter["failed"],
+        "failed": len(final_failed_jobs),
+        "waves_run": last_wave_ran,
         "sft_count": len(sft_records),
         "dpo_count": len(dpo_records),
         "cost_usd": cost_summary["cost_usd"],
@@ -1623,6 +1792,7 @@ def process_run_directory(
     bundle_dir: Optional[Path] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     workers: int = 1,
+    max_rounds: int = 3,
 ) -> List[Path]:
     """Processes a timestamped run directory (via `metadata_index.json`), an RFC directory,
     or a single `<protocol>_trajectory.json` file, generating `<protocol>_think.json` files
@@ -1639,4 +1809,5 @@ def process_run_directory(
         bundle_dir=bundle_dir,
         on_event=on_event,
         workers=workers,
+        max_rounds=max_rounds,
     )

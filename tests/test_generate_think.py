@@ -557,3 +557,81 @@ def test_resolve_output_bundle_dir_flag(tmp_path):
         resolve_output_bundle_dir(None, "   ")
     with pytest.raises(ValueError):
         resolve_output_bundle_dir(None, "///")
+
+
+def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
+    run_dir = tmp_path / "source_run"
+    for rfc_num, folder, proto in (
+        ("RFC 9001", "proto_ok", "proto_ok"),
+        ("RFC 9002", "proto_flaky", "proto_flaky"),
+        ("RFC 9003", "proto_dead", "proto_dead"),
+    ):
+        pdir = run_dir / folder
+        pdir.mkdir(parents=True)
+        traj = _sample_trajectory_dict()
+        traj["run_id"] = f"{folder}_run"
+        traj["rfc_metadata"]["rfc_id"] = rfc_num
+        traj["rfc_metadata"]["protocol_name"] = proto
+        (pdir / f"{proto}_trajectory.json").write_text(json.dumps(traj), encoding="utf-8")
+        (pdir / f"{proto}.scm").write_text('(herald "T")\n(defprotocol p basic)\n', encoding="utf-8")
+
+    bundle_dir = tmp_path / "out_bundle"
+    call_counts = {"RFC 9001": 0, "RFC 9002": 0, "RFC 9003": 0}
+    dead_should_pass = {"ok": False}
+
+    def _fake_synth(trajectory_data, model=None, allow_fallback=True):
+        rfc_id = trajectory_data["rfc_metadata"]["rfc_id"]
+        call_counts[rfc_id] += 1
+        if rfc_id == "RFC 9002" and call_counts[rfc_id] == 1:
+            raise RuntimeError("429 RateLimitError: too many requests")
+        if rfc_id == "RFC 9003" and not dead_should_pass["ok"]:
+            raise RuntimeError("504 Gateway Timeout")
+        return compile_deterministic_reasoning_steps(trajectory_data), "dspy_hindsight_llm"
+
+    with patch("src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
+        generated_pass1 = process_targets(
+            target_paths=[run_dir],
+            model="nous/deepseek/deepseek-v4-pro",
+            mode="llm",
+            min_tier="SILVER",
+            bundle_dir=bundle_dir,
+            workers=2,
+            max_rounds=2,
+            retry_cooldown_seconds=0.0,
+        )
+
+    assert len(generated_pass1) == 2
+    assert call_counts == {"RFC 9001": 1, "RFC 9002": 2, "RFC 9003": 2}
+    status1 = json.loads((bundle_dir / "job_status.json").read_text(encoding="utf-8"))
+    assert status1["succeeded"] == 2
+    assert status1["failed"] == 1
+    assert status1["state"] == "completed_with_failures"
+
+    failed1 = json.loads((bundle_dir / "failed_jobs.json").read_text(encoding="utf-8"))
+    assert len(failed1) == 1
+    assert failed1[0]["folder_name"] == "proto_dead"
+    assert failed1[0]["attempts"] == 2
+
+    # Second invocation with default skip-existing reuses proto_ok & proto_flaky (0 new LLM calls)
+    # and resolves proto_dead cleanly, pruning failed_jobs.json to [].
+    dead_should_pass["ok"] = True
+    with patch("src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
+        generated_pass2 = process_targets(
+            target_paths=[run_dir],
+            model="nous/deepseek/deepseek-v4-pro",
+            mode="llm",
+            min_tier="SILVER",
+            bundle_dir=bundle_dir,
+            workers=2,
+            max_rounds=2,
+            retry_cooldown_seconds=0.0,
+        )
+
+    assert len(generated_pass2) == 3
+    assert call_counts == {"RFC 9001": 1, "RFC 9002": 2, "RFC 9003": 3}
+    status2 = json.loads((bundle_dir / "job_status.json").read_text(encoding="utf-8"))
+    assert status2["succeeded"] == 3
+    assert status2["reused"] == 2
+    assert status2["failed"] == 0
+    assert status2["state"] == "completed"
+    assert json.loads((bundle_dir / "failed_jobs.json").read_text(encoding="utf-8")) == []

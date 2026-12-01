@@ -7,7 +7,11 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-from src.generate_think.dspy_think_synthesizer import get_think_cost_summary, process_targets
+from src.generate_think.dspy_think_synthesizer import (
+    get_last_failed_jobs,
+    get_think_cost_summary,
+    process_targets,
+)
 from src.logging_config import configure_pipeline_logging
 from src.system_config import SYSTEM_CONFIG
 from src.visualizer.think_server import run_think_visualizer_in_background
@@ -108,6 +112,15 @@ def main() -> None:
         type=int,
         default=None,
         help="Parallel synthesis worker threads (default: 4 for llm/auto, 1 for deterministic).",
+    )
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=3,
+        help=(
+            "Maximum queue-drain retry waves for failed protocols (default: 3). Succeeded protocols "
+            "leave the queue immediately; failed ones re-queue automatically at reduced concurrency."
+        ),
     )
     parser.add_argument(
         "--mode",
@@ -249,6 +262,7 @@ def main() -> None:
     if args.mode != "deterministic":
         print(f"- Model       : {active_model}")
     print(f"- Workers     : {effective_workers}")
+    print(f"- Max Rounds  : {max(1, int(args.max_rounds))}")
     print(f"- Min Tier    : {args.min_tier}")
     print(f"- Resume Mode : {'overwrite' if args.overwrite else 'skip-existing'}")
     print(f"- Deduplicate : {not args.no_dedup}")
@@ -277,9 +291,11 @@ def main() -> None:
         bundle_dir=bundle_dir,
         on_event=think_server.publish_event if think_server else None,
         workers=effective_workers,
+        max_rounds=max(1, int(args.max_rounds)),
     )
     elapsed = time.monotonic() - t0
     cost_summary = get_think_cost_summary()
+    failed_jobs = get_last_failed_jobs()
 
     print(f"\n{'=' * 70}")
     print(f" PHASE 3 COMPLETE: {len(generated_files)} <protocol>_think.json artifact(s) in {elapsed:.1f}s")
@@ -288,10 +304,21 @@ def main() -> None:
         print(f"  -> {path}")
     if bundle_dir:
         print(f"\n  Bundle Manifest : {bundle_dir / 'MANIFEST.csv'}")
+        print(f"  Job Status      : {bundle_dir / 'job_status.json'}")
+        print(f"  Failed Ledger   : {bundle_dir / 'failed_jobs.json'}")
         if not args.no_jsonl:
             print(f"  SFT Dataset     : {bundle_dir / 'sft_train.jsonl'}")
             if (bundle_dir / "dpo_pairs.jsonl").exists():
                 print(f"  DPO Pairs       : {bundle_dir / 'dpo_pairs.jsonl'}")
+    if failed_jobs:
+        print(
+            f"\n  FAILED PROTOCOLS ({len(failed_jobs)} unresolved — saved to failed_jobs.json; "
+            f"re-run the exact same command to retry only these):"
+        )
+        for item in failed_jobs[:15]:
+            print(f"  - {item['folder_name']} (attempts={item['attempts']}): {str(item['last_error'])[:120]}")
+        if len(failed_jobs) > 15:
+            print(f"  ... and {len(failed_jobs) - 15} more (see failed_jobs.json)")
     if cost_summary["calls"] > 0:
         print(f"\n  PHASE 3 COST & TOKEN TELEMETRY ({cost_summary['model'] or active_model})")
         print(f"  - LLM Calls         : {cost_summary['calls']}")
