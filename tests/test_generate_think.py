@@ -635,3 +635,16 @@ def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
     assert status2["failed"] == 0
     assert status2["state"] == "completed"
     assert json.loads((bundle_dir / "failed_jobs.json").read_text(encoding="utf-8")) == []
+
+    # Verify scaffold echo scrubbing + Megatron SFT/DPO token & conversational array metadata
+    assert _sanitize_hindsight_leakage("matching the target scaffold") == "matching the CPSA specification"
+    sft_lines = [json.loads(line) for line in (bundle_dir / "sft_train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(sft_lines) == 3
+    assert sft_lines[0]["est_total_tokens"] > 0
+    assert sft_lines[0]["prompt_chars"] > 0 and sft_lines[0]["completion_chars"] > 0
+    dpo_path = bundle_dir / "dpo_pairs.jsonl"
+    if dpo_path.exists():
+        dpo_lines = [json.loads(line) for line in dpo_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if dpo_lines:
+            assert dpo_lines[0]["chosen"][-1]["role"] == "assistant"
+            assert dpo_lines[0]["rejected"][-1]["role"] == "assistant"

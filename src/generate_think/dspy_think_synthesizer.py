@@ -612,6 +612,7 @@ def _sanitize_hindsight_leakage(text: str) -> str:
         (r"(?i)\baccording to the trajectory metadata\b", "by CPSA's strand-space semantics"),
         (r"(?i)\bthe compiler backtracking history (?:indicates|shows) that\b", "Wait—let me verify CPSA's compiler invariants:"),
         (r"(?i)\bthe preskeleton verdicts confirm that\b", "To verify our security goals in CPSA,"),
+        (r"(?i)\b(?:target|ground-truth|reference|provided)\s+scaffold\b", "CPSA specification"),
         (r"\[G\s*\(fromList\s*\[.*?\]\)\]\s*", ""),
         (r'Id\s*\(\d+,\s*"([^"]+)"\)', r"`\1`"),
         (r"\bmkVar:\s*", ""),
@@ -752,8 +753,8 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
     user_prompt = (
         f"{rfc_context_and_slice}\n\n"
         f"Compiler & Solver Backtracking Points to Include as Internal Self-Checks:\n{backtracking_history}\n\n"
-        f"Target Ground-Truth Scaffold (Arrive at these exact identifiers/terms via first-principles deduction "
-        f"without ever mentioning they were provided):\n{verified_scaffold}"
+        f"Target CPSA Specification (Derive every identifier and S-expression below organically from the "
+        f"protocol specification text above; never mention that a reference was supplied):\n{verified_scaffold}"
     )
 
     effective_max_tokens = think_spec.max_tokens
@@ -828,7 +829,13 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
                 logger.warning("Disabling response_format json_mode for %s after provider error: %s", rfc_id, err_str[:160])
                 use_json_mode = False
                 continue
-            if "max_tokens" in err_lower and (effective_max_tokens or 65536) > 16384:
+            if (
+                any(
+                    tok in err_lower
+                    for tok in ("max_tokens", "max_completion_tokens", "context length", "context_length", "maximum context")
+                )
+                and (effective_max_tokens or 65536) > 16384
+            ):
                 logger.warning("Capping max_tokens to 16384 for %s after provider cap error: %s", rfc_id, err_str[:160])
                 effective_max_tokens = 16384
                 continue
@@ -1252,6 +1259,8 @@ def _write_companion_training_files(dest_dir: Path, stem: str, bundle_dict: Dict
     train_txt_path = dest_dir / f"{stem}_train.txt"
     train_txt_path.write_text(_render_chatml_training_text(sft_messages), encoding="utf-8")
 
+    prompt_chars = sum(len(m.get("content", "")) for m in sft_messages[:2])
+    completion_chars = len(sft_messages[-1].get("content", ""))
     sft_record = {
         "run_id": bundle_dict.get("run_id", ""),
         "rfc_id": bundle_dict.get("rfc_id", ""),
@@ -1260,6 +1269,9 @@ def _write_companion_training_files(dest_dir: Path, stem: str, bundle_dict: Dict
         "quality_tier": bundle_dict.get("quality_tier", ""),
         "synthesis_mode": bundle_dict.get("synthesis_mode", ""),
         "synthesis_model": bundle_dict.get("synthesis_model") or "",
+        "prompt_chars": prompt_chars,
+        "completion_chars": completion_chars,
+        "est_total_tokens": (prompt_chars + completion_chars) // 4,
         "messages": sft_messages,
     }
     sft_jsonl_path = dest_dir / f"{stem}_sft.jsonl"
@@ -1556,6 +1568,11 @@ def process_targets(
             shapes_xhtml = next(iter(sorted(effective_dir.glob("*_shapes.xhtml"))), None)
             scm_file = effective_dir / f"{stem}.scm"
 
+            sft_msgs = think_data["sft_messages"]
+            prompt_chars = sum(len(m.get("content", "")) for m in sft_msgs[:2])
+            completion_chars = len(sft_msgs[-1].get("content", ""))
+            est_total_tokens = (prompt_chars + completion_chars) // 4
+
             sft_rec = {
                 "run_id": think_data["run_id"],
                 "rfc_id": think_data["rfc_id"],
@@ -1565,7 +1582,10 @@ def process_targets(
                 "synthesis_mode": think_data.get("synthesis_mode", ""),
                 "synthesis_model": think_data.get("synthesis_model") or "",
                 "folder_name": folder_name,
-                "messages": think_data["sft_messages"],
+                "prompt_chars": prompt_chars,
+                "completion_chars": completion_chars,
+                "est_total_tokens": est_total_tokens,
+                "messages": sft_msgs,
             }
             dpo_recs = [
                 {
@@ -1574,6 +1594,8 @@ def process_targets(
                     "protocol_name": think_data["protocol_name"],
                     "quality_tier": think_data["quality_tier"],
                     "folder_name": folder_name,
+                    "chosen": list(pair["prompt_messages"]) + [{"role": "assistant", "content": pair["chosen_response"]}],
+                    "rejected": list(pair["prompt_messages"]) + [{"role": "assistant", "content": pair["rejected_response"]}],
                     **pair,
                 }
                 for pair in think_data.get("dpo_contrastive_pairs", [])
@@ -1589,6 +1611,9 @@ def process_targets(
                 "synthesis_model": think_data.get("synthesis_model") or "",
                 "shapes_count": shapes_count,
                 "dpo_pairs_count": len(dpo_recs),
+                "prompt_chars": prompt_chars,
+                "completion_chars": completion_chars,
+                "est_total_tokens": est_total_tokens,
                 "scm_file": scm_file.name if scm_file.exists() else "",
                 "shapes_xhtml_file": shapes_xhtml.name if shapes_xhtml else "",
                 "trajectory_file": traj_path.name,
