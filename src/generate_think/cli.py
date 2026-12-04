@@ -119,12 +119,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--json-system-prompt",
-        choices=["schema", "compact", "stage2"],
-        default="schema",
+        choices=["compact", "schema", "stage2"],
+        default="compact",
         help=(
-            "System prompt style for --target-format json SFT/DPO rows: 'schema' (default, embeds full "
-            "CPSAProtocolSpecification JSON schema), 'compact' (~250-token field summary), or 'stage2' "
-            "(full 03_protocol_extraction.md prompt + JSON schema)."
+            "System prompt style for --target-format json SFT/DPO rows: 'compact' (default, ~250-token "
+            "field summary preserving 32K context headroom), 'schema' (embeds deduplicated CPSAProtocolSpecification "
+            "JSON schema via $defs.CPSATerm), or 'stage2' (full 03_protocol_extraction.md + deduplicated schema)."
         ),
     )
     parser.add_argument(

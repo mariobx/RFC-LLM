@@ -1025,10 +1025,32 @@
       }
 
       function highlightJson(code) {
-        return escapeHtml(String(code || ''))
-          .replace(/("(?:\\.|[^"\\])*")(\s*:)/g, '<span class="scm-kw">$1</span>$2')
-          .replace(/(:\s*)("(?:\\.|[^"\\])*")/g, '$1<span class="scm-str">$2</span>')
-          .replace(/\b(true|false|null)\b/g, '<span class="scm-sort">$1</span>');
+        const raw = String(code || '');
+        const tokenRe = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+        let out = '';
+        let lastIdx = 0;
+        let m;
+        while ((m = tokenRe.exec(raw)) !== null) {
+          if (m.index > lastIdx) {
+            out += escapeHtml(raw.slice(lastIdx, m.index));
+          }
+          if (m[1] !== undefined) {
+            if (m[2]) {
+              out += '<span class="scm-kw">' + escapeHtml(m[1]) + '</span>' + escapeHtml(m[2]);
+            } else {
+              out += '<span class="scm-str">' + escapeHtml(m[1]) + '</span>';
+            }
+          } else if (m[3] !== undefined) {
+            out += '<span class="scm-sort">' + escapeHtml(m[3]) + '</span>';
+          } else if (m[4] !== undefined) {
+            out += '<span class="scm-sort">' + escapeHtml(m[4]) + '</span>';
+          }
+          lastIdx = tokenRe.lastIndex;
+        }
+        if (lastIdx < raw.length) {
+          out += escapeHtml(raw.slice(lastIdx));
+        }
+        return out;
       }
 
       function highlightScheme(code) {
@@ -1381,6 +1403,7 @@
           if (!dpoPairs.length) {
             html += '<div class="step-card"><div class="step-body" style="color:var(--text-muted);">Zero-shot pass: no compiler-rejected Stage 5 or Stage 6 repair attempts for this protocol.</div></div>';
           } else {
+            const dpoTargetLabel = d.target_format === 'json' ? 'JSON IR' : '.scm';
             html += dpoPairs.map((pair, idx) => (
               '<div class="msg-card">' +
                 '<div class="msg-header">' +
@@ -1390,11 +1413,11 @@
                 '<div class="diag-banner">' + escapeHtml(pair.compiler_diagnostic || '') + '</div>' +
                 '<div class="dpo-grid">' +
                   '<div class="code-shell">' +
-                    '<div class="code-shell-bar"><span><span class="dot ok" style="margin-right:6px;"></span>CHOSEN (&lt;think&gt; + verified .scm)</span></div>' +
+                    '<div class="code-shell-bar"><span><span class="dot ok" style="margin-right:6px;"></span>CHOSEN (&lt;think&gt; + verified ' + dpoTargetLabel + ')</span></div>' +
                     '<pre class="code-pre" style="max-height:280px;">' + escapeHtml(pair.chosen_response || '') + '</pre>' +
                   '</div>' +
                   '<div class="code-shell">' +
-                    '<div class="code-shell-bar"><span><span class="dot bad" style="margin-right:6px;"></span>REJECTED (compiler-failed .scm)</span></div>' +
+                    '<div class="code-shell-bar"><span><span class="dot bad" style="margin-right:6px;"></span>REJECTED (compiler-failed ' + dpoTargetLabel + ')</span></div>' +
                     '<pre class="code-pre" style="max-height:280px;">' + escapeHtml(pair.rejected_response || '') + '</pre>' +
                   '</div>' +
                 '</div>' +
@@ -1670,16 +1693,12 @@
         const items = [];
         let idx = 0;
         for (const [protoKey, entries] of groups.entries()) {
-          const thinkEntry =
-            entries.find((e) => e.file.name.endsWith('_think_json.json'))
-            || entries.find((e) => e.file.name.endsWith('_think.json'));
+          const thinkEntries = entries.filter(
+            (e) => e.file.name.endsWith('_think.json') || e.file.name.endsWith('_think_json.json')
+          );
           const trajEntry = entries.find((e) => e.file.name.endsWith('_trajectory.json'));
-          if (!thinkEntry && !trajEntry) continue;
+          if (!thinkEntries.length && !trajEntry) continue;
 
-          let thinkData = {};
-          if (thinkEntry) {
-            try { thinkData = JSON.parse(await thinkEntry.file.text()); } catch (_) {}
-          }
           let trajData = {};
           if (trajEntry) {
             try { trajData = JSON.parse(await trajEntry.file.text()); } catch (_) {}
@@ -1690,10 +1709,9 @@
             ? await scmEntry.file.text()
             : ((trajData.final_verified_output && trajData.final_verified_output.final_scm_with_header) || '');
           const specJsonEntry = entries.find((e) => e.file.name.endsWith('_spec.json'));
-          const targetFormat = (thinkData.target_format || (thinkEntry && thinkEntry.file.name.endsWith('_think_json.json') ? 'json' : 'scm')).toLowerCase();
-          let targetJsonCode = specJsonEntry ? await specJsonEntry.file.text() : '';
-          if (!targetJsonCode && trajData.final_verified_output && trajData.final_verified_output.final_ast) {
-            targetJsonCode = JSON.stringify(trajData.final_verified_output.final_ast, null, 2);
+          let sharedSpecJsonCode = specJsonEntry ? await specJsonEntry.file.text() : '';
+          if (!sharedSpecJsonCode && trajData.final_verified_output && trajData.final_verified_output.final_ast) {
+            sharedSpecJsonCode = JSON.stringify(trajData.final_verified_output.final_ast, null, 2);
           }
           const shapesXhtmlEntry = entries.find((e) => e.file.name.endsWith('_shapes.xhtml'));
           const fullXhtmlEntry = entries.find((e) => e.file.name.endsWith('.xhtml') && !e.file.name.endsWith('_shapes.xhtml'));
@@ -1711,12 +1729,9 @@
           }
 
           const folderName = protoKey.split('/').pop() || rootName;
-          const stem = thinkEntry
-            ? thinkEntry.file.name.replace(/_think(?:_json)?\.json$/, '')
-            : trajEntry.file.name.replace(/_trajectory\.json$/, '');
-          const itemId = 'local_' + (++idx);
           const rfcMeta = trajData.rfc_metadata || {};
           const qa = trajData.quality_assessment || {};
+          const sharedVerbatimSlice = rfcMeta.verbatim_rfc_slice || (sliceEntry ? await sliceEntry.file.text() : '');
 
           const dirFiles = entries.map((e) => {
             const subRel = e.rel.startsWith(protoKey + '/') ? e.rel.slice(protoKey.length + 1) : e.file.name;
@@ -1732,62 +1747,87 @@
             return { relative_path: subRel, name: e.file.name, size_bytes: e.file.size, kind, localFile: e.file };
           }).sort((a, b) => a.relative_path.localeCompare(b.relative_path));
 
-          const summary = {
-            item_id: itemId,
-            folder_name: folderName,
-            stem,
-            target_format: targetFormat,
-            json_system_prompt_mode: thinkData.json_system_prompt_mode || null,
-            protocol_dir: protoKey,
-            rfc_id: thinkData.rfc_id || rfcMeta.rfc_id || folderName,
-            rfc_title: thinkData.rfc_title || rfcMeta.rfc_title || stem,
-            protocol_name: thinkData.protocol_name || rfcMeta.protocol_name || stem,
-            algebra: thinkData.algebra || rfcMeta.algebra || 'basic',
-            quality_tier: String(thinkData.quality_tier || qa.quality_tier || 'UNKNOWN').toUpperCase(),
-            synthesis_mode: thinkData.synthesis_mode || (thinkEntry ? 'unknown' : 'pending'),
-            synthesis_model: thinkData.synthesis_model || '',
-            bundle_name: rootName,
-            has_think: Boolean(thinkEntry && thinkData.thinking_block),
-            dpo_pairs_count: (thinkData.dpo_contrastive_pairs || []).length,
-            shapes_count: ((trajData.stage6_cpsa4_solver || {}).shapes_analysis_from_shapes_txt || {}).total_realized_shapes || 0,
-            security_verdict: 'UNKNOWN',
-          };
+          const candidates = thinkEntries.length ? thinkEntries : [null];
+          for (const thinkEntry of candidates) {
+            let thinkData = {};
+            const localRawThinkJson = thinkEntry ? await thinkEntry.file.text() : '';
+            if (localRawThinkJson) {
+              try { thinkData = JSON.parse(localRawThinkJson); } catch (_) {}
+            }
 
-          const trainTxtEntry = entries.find((e) => e.file.name.endsWith('_train.txt'));
-          const sftJsonlEntry = entries.find((e) => e.file.name.endsWith('_sft.jsonl'));
-          const localSftMsgs = thinkData.sft_messages || [];
-          const localTrainText = trainTxtEntry
-            ? await trainTxtEntry.file.text()
-            : localSftMsgs.map((m) => '<|im_start|>' + m.role + '\n' + (m.content || '') + '<|im_end|>').join('\n');
-          const localSftJsonl = sftJsonlEntry ? (await sftJsonlEntry.file.text()).trim() : '';
-          const localRawThinkJson = thinkEntry ? await thinkEntry.file.text() : '';
+            const isInPlaceJsonFile = Boolean(thinkEntry && thinkEntry.file.name.endsWith('_think_json.json'));
+            const targetFormat = (thinkData.target_format || (isInPlaceJsonFile ? 'json' : 'scm')).toLowerCase();
+            const stem = thinkEntry
+              ? thinkEntry.file.name.replace(/_think(?:_json)?\.json$/, '')
+              : trajEntry.file.name.replace(/_trajectory\.json$/, '');
+            const itemId = 'local_' + (++idx);
 
-          const detail = Object.assign({}, summary, {
-            reasoning_steps: thinkData.reasoning_steps || {},
-            thinking_block: thinkData.thinking_block || '',
-            sft_messages: localSftMsgs,
-            dpo_contrastive_pairs: thinkData.dpo_contrastive_pairs || [],
-            training_file_text: localTrainText,
-            sft_jsonl_line: localSftJsonl,
-            assistant_target_text: localSftMsgs.length >= 3 ? (localSftMsgs[2].content || '') : '',
-            raw_think_json: localRawThinkJson,
-            scm_filename: scmEntry ? scmEntry.file.name : (stem + '.scm'),
-            scm_code: scmCode,
-            target_json_filename: specJsonEntry ? specJsonEntry.file.name : (stem + '_spec.json'),
-            target_json_code: targetJsonCode,
-            shapes_xhtml_url: shapesUrl,
-            full_xhtml_url: fullUrl,
-            verbatim_slice: rfcMeta.verbatim_rfc_slice || (sliceEntry ? await sliceEntry.file.text() : ''),
-            rfc_style_slice: rfcMeta.rfc_style_slice || '',
-            debloated_slice: rfcMeta.debloated_rfc_slice || '',
-            shapes_summary: {
-              total_realized_shapes: summary.shapes_count,
-            },
-            directory_files: dirFiles,
-          });
+            const localSftMsgs = thinkData.sft_messages || [];
+            const assistantTarget = localSftMsgs.length >= 3 ? (localSftMsgs[2].content || '') : '';
+            let targetJsonCode = sharedSpecJsonCode;
+            if (!targetJsonCode && targetFormat === 'json' && assistantTarget.includes('</think>')) {
+              targetJsonCode = assistantTarget.split('</think>')[1].trim();
+            }
 
-          items.push(summary);
-          state.localStore.set(itemId, detail);
+            const summary = {
+              item_id: itemId,
+              folder_name: folderName,
+              stem,
+              target_format: targetFormat,
+              json_system_prompt_mode: thinkData.json_system_prompt_mode || null,
+              protocol_dir: protoKey,
+              rfc_id: thinkData.rfc_id || rfcMeta.rfc_id || folderName,
+              rfc_title: thinkData.rfc_title || rfcMeta.rfc_title || stem,
+              protocol_name: thinkData.protocol_name || rfcMeta.protocol_name || stem,
+              algebra: thinkData.algebra || rfcMeta.algebra || 'basic',
+              quality_tier: String(thinkData.quality_tier || qa.quality_tier || 'UNKNOWN').toUpperCase(),
+              synthesis_mode: thinkData.synthesis_mode || (thinkEntry ? 'unknown' : 'pending'),
+              synthesis_model: thinkData.synthesis_model || '',
+              bundle_name: rootName,
+              has_think: Boolean(thinkEntry && thinkData.thinking_block),
+              dpo_pairs_count: (thinkData.dpo_contrastive_pairs || []).length,
+              shapes_count: ((trajData.stage6_cpsa4_solver || {}).shapes_analysis_from_shapes_txt || {}).total_realized_shapes || 0,
+              security_verdict: 'UNKNOWN',
+            };
+
+            const trainTxtEntry = isInPlaceJsonFile
+              ? entries.find((e) => e.file.name.endsWith('_json_train.txt'))
+              : entries.find((e) => e.file.name.endsWith('_train.txt') && !e.file.name.endsWith('_json_train.txt'));
+            const sftJsonlEntry = isInPlaceJsonFile
+              ? entries.find((e) => e.file.name.endsWith('_json_sft.jsonl'))
+              : entries.find((e) => e.file.name.endsWith('_sft.jsonl') && !e.file.name.endsWith('_json_sft.jsonl'));
+            const localTrainText = trainTxtEntry
+              ? await trainTxtEntry.file.text()
+              : localSftMsgs.map((m) => '<|im_start|>' + m.role + '\n' + (m.content || '') + '<|im_end|>').join('\n');
+            const localSftJsonl = sftJsonlEntry ? (await sftJsonlEntry.file.text()).trim() : '';
+
+            const detail = Object.assign({}, summary, {
+              reasoning_steps: thinkData.reasoning_steps || {},
+              thinking_block: thinkData.thinking_block || '',
+              sft_messages: localSftMsgs,
+              dpo_contrastive_pairs: thinkData.dpo_contrastive_pairs || [],
+              training_file_text: localTrainText,
+              sft_jsonl_line: localSftJsonl,
+              assistant_target_text: assistantTarget,
+              raw_think_json: localRawThinkJson,
+              scm_filename: scmEntry ? scmEntry.file.name : (stem + '.scm'),
+              scm_code: scmCode,
+              target_json_filename: specJsonEntry ? specJsonEntry.file.name : (stem + '_spec.json'),
+              target_json_code: targetJsonCode,
+              shapes_xhtml_url: shapesUrl,
+              full_xhtml_url: fullUrl,
+              verbatim_slice: sharedVerbatimSlice,
+              rfc_style_slice: rfcMeta.rfc_style_slice || '',
+              debloated_slice: rfcMeta.debloated_rfc_slice || '',
+              shapes_summary: {
+                total_realized_shapes: summary.shapes_count,
+              },
+              directory_files: dirFiles,
+            });
+
+            items.push(summary);
+            state.localStore.set(itemId, detail);
+          }
         }
 
         state.mode = 'local';

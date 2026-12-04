@@ -62,6 +62,69 @@ class SynthesizedReasoningSteps(BaseModel):
     )
 
 
+class SynthesizedJsonReasoningSteps(BaseModel):
+    """Structured 5-phase hindsight reasoning steps tailored strictly for JSON-IR (`--target-format json`).
+
+    Uses the exact same field names and monologue-first ordering as `SynthesizedReasoningSteps` so
+    downstream `ThinkArtifactBundle` storage is identical, while eliminating contradictory Lisp `.scm`
+    instructions from the teacher LLM's schema system prompt.
+    """
+
+    full_thinking_monologue: str = Field(
+        ...,
+        description=(
+            "Primary, complete, natural first-person reasoning scratchpad (written FIRST with full detail, "
+            "never a short summary and never a numbered rubric). Reads the protocol specification, maps fields "
+            "to typed JSON-IR `variables` entries ({name, sort, description, rfc_field}), drafts literal JSON-IR "
+            "`trace` events ({direction, channel, message_term}) using prefix operator arrays (['enc', ..., key], "
+            "['cat', ...], ['hash', ...], ['pubk', ...], ['privk', ...], ['invk', ...], ['ltk', ...], "
+            "['exp', ['gen'], 'x']) with ZERO raw Lisp/Scheme S-expressions and ZERO invented pseudo-code, "
+            "performs organic 'Wait, let me check...' CPSA 4.4.9 invariant self-corrections without quoting "
+            "compiler logs or Haskell internal dumps, and finalizes `primary_secrecy_goals` and `skeletons` "
+            "(variables, strands, non_originating, unique_originating, unique_generated, listeners, facts). "
+            "Omit outer <think> tags."
+        ),
+    )
+    step1_protocol_and_algebra: str = Field(
+        ...,
+        description=(
+            "First-person deduction of `protocol_name`, `herald_comment`, participating roles, "
+            "and why `message_algebra` must be 'basic' or 'diffie-hellman' based on the specification text."
+        ),
+    )
+    step2_principals_and_variables: str = Field(
+        ...,
+        description=(
+            "First-person mapping of specification message fields to JSON-IR `variables` entries "
+            "({name, sort, rfc_field}) using valid sorts (name, text, data, skey, akey, rndx, expt, chan, locn, mesg)."
+        ),
+    )
+    step3_message_flow_and_terms: str = Field(
+        ...,
+        description=(
+            "Step-by-step derivation of each role's ordered `trace` array ({direction, channel, message_term}) "
+            "using exact JSON prefix operator arrays (['cat', ...], ['enc', ..., key], ['hash', ...], "
+            "['pubk', ...], ['privk', ...], ['invk', ...], ['ltk', ...], ['exp', ['gen'], ...]) with zero Lisp syntax."
+        ),
+    )
+    step4_compiler_backtracking_and_invariants: str = Field(
+        ...,
+        description=(
+            "Explicit self-correction ('Wait, let me check...') and verification of CPSA 4.4.9 JSON-IR "
+            "invariants: term destructibility, `inputs`/`outputs` disjointness from `unique_originating`/"
+            "`unique_generated`, Equation 10.1 encryption key sort rules, and Diffie-Hellman `rndx`/`expt` rules."
+        ),
+    )
+    step5_preskeleton_verdicts_and_goals: str = Field(
+        ...,
+        description=(
+            "Derivation of `primary_secrecy_goals` and `skeletons`: why participant POV skeletons omit "
+            "`listeners` so CPSA realizes multi-strand authentication shapes, and how the secrecy skeleton "
+            "pairs `listeners` with `non_originating`/`unique_originating`/`unique_generated` and `facts`."
+        ),
+    )
+
+
 class DPOContrastivePair(BaseModel):
     """Compiler-verified Direct Preference Optimization (DPO) contrastive pair."""
 
@@ -118,7 +181,11 @@ class ThinkArtifactBundle(BaseModel):
     )
     json_system_prompt_mode: Optional[Literal["schema", "compact", "stage2"]] = Field(
         default=None,
-        description="System prompt mode used when target_format == 'json' ('schema', 'compact', or 'stage2')",
+        description="System prompt mode used when target_format == 'json' ('compact', 'schema', or 'stage2')",
+    )
+    spec_body_sha256: Optional[str] = Field(
+        default=None,
+        description="Herald-invariant SHA-256 digest of the canonical protocol body (excluding herald title) for repeat detection",
     )
     reasoning_steps: SynthesizedReasoningSteps = Field(
         ...,

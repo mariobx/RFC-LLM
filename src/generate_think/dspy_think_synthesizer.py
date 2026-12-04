@@ -6,8 +6,10 @@ inside each RFC directory alongside `<protocol>_trajectory.json` and `<protocol>
 """
 
 import concurrent.futures
+import copy
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import random
@@ -24,9 +26,11 @@ import litellm
 
 from src.generate_think.think_schema import (
     DPOContrastivePair,
+    SynthesizedJsonReasoningSteps,
     SynthesizedReasoningSteps,
     ThinkArtifactBundle,
 )
+from src.intermediate_representation.cpsa_grammar import CPSA_TERM_JSON_SCHEMA
 from src.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
 from src.logging_config import get_pipeline_logger
 from src.prompt_loader import (
@@ -70,11 +74,21 @@ SFT_JSON_COMPACT_SYSTEM_PROMPT: str = (
     "(inputs, outputs, unique_originating, unique_generated, non_originating), primary_secrecy_goals, "
     "and Point-of-View and secrecy skeletons (variables, strands, non_originating, unique_originating, "
     "unique_generated, listeners, facts). After </think>, emit ONLY a raw, valid, pretty-printed "
-    "CPSAProtocolSpecification JSON object (no markdown fences and no raw Lisp .scm code)."
+    "CPSAProtocolSpecification JSON object (omitting null and empty-default fields, with a concise "
+    "protocol title in herald_comment if included, no markdown fences, and no raw Lisp .scm code)."
 )
 
 VALID_TARGET_FORMATS = ("scm", "json")
-VALID_JSON_SYSTEM_PROMPT_MODES = ("schema", "compact", "stage2")
+VALID_JSON_SYSTEM_PROMPT_MODES = ("compact", "schema", "stage2")
+DEFAULT_JSON_SYSTEM_PROMPT_MODE = "compact"
+
+_HERALD_REPAIR_REGEX = re.compile(
+    r"snowball\s+repair|repair\s+attempt\s*#|repair\s+note\s*:|repair\s*:|repair\s+for\s+|"
+    r"tier-\d+\s+repair|remaining\s+open\s+issue|primary_secrecy_goals",
+    re.IGNORECASE,
+)
+
+_STAGE2_GATEKEEPER_KEYS = frozenset({"is_verifiable_protocol", "ineligibility_reason", "auth_only_rationale"})
 
 
 def _normalize_target_format(target_format: Optional[str]) -> str:
@@ -85,7 +99,7 @@ def _normalize_target_format(target_format: Optional[str]) -> str:
 
 
 def _normalize_json_system_prompt_mode(mode: Optional[str]) -> str:
-    val = (mode or "schema").strip().lower()
+    val = (mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE).strip().lower()
     if val not in VALID_JSON_SYSTEM_PROMPT_MODES:
         raise ValueError(
             f"Unsupported json_system_prompt_mode {mode!r}; expected one of {VALID_JSON_SYSTEM_PROMPT_MODES}"
@@ -93,23 +107,57 @@ def _normalize_json_system_prompt_mode(mode: Optional[str]) -> str:
     return val
 
 
-def build_json_sft_system_prompt(json_system_prompt_mode: str = "schema") -> str:
+def _deduplicate_cpsa_term_schema(raw_schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Hoists repeated inline copies of `CPSA_TERM_JSON_SCHEMA` into `$defs.CPSATerm` `$ref`s.
+
+    Reduces `CPSAProtocolSpecification.model_json_schema()` from ~41 KB (43 duplicated `anyOf`
+    blocks) down to ~12 KB while preserving exact JSON Schema semantics.
+    """
+    schema = copy.deepcopy(raw_schema)
+    term_anyof = CPSA_TERM_JSON_SCHEMA.get("anyOf")
+    term_desc = CPSA_TERM_JSON_SCHEMA.get("description")
+    found_term = False
+
+    def _rewrite(node: Any) -> Any:
+        nonlocal found_term
+        if isinstance(node, dict):
+            if node.get("anyOf") == term_anyof:
+                found_term = True
+                ref_obj: Dict[str, Any] = {"$ref": "#/$defs/CPSATerm"}
+                node_desc = node.get("description")
+                if node_desc and node_desc != term_desc:
+                    ref_obj["description"] = node_desc
+                return ref_obj
+            return {k: _rewrite(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_rewrite(item) for item in node]
+        return node
+
+    rewritten = _rewrite(schema)
+    if found_term:
+        rewritten.setdefault("$defs", {})["CPSATerm"] = copy.deepcopy(CPSA_TERM_JSON_SCHEMA)
+    return rewritten
+
+
+def build_json_sft_system_prompt(json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE) -> str:
     """Builds the SFT/DPO system prompt for `--target-format json` completions."""
     mode = _normalize_json_system_prompt_mode(json_system_prompt_mode)
     if mode == "compact":
         return SFT_JSON_COMPACT_SYSTEM_PROMPT
+    dedup_schema = _deduplicate_cpsa_term_schema(CPSAProtocolSpecification.model_json_schema())
+    schema_str = json.dumps(dedup_schema, indent=2)
     if mode == "stage2":
-        stage2_prompt = build_schema_system_prompt(
-            PROMPT_PROTOCOL_EXTRACTION,
-            CPSAProtocolSpecification,
-        )
+        stage2_body = load_prompt(PROMPT_PROTOCOL_EXTRACTION)
         return (
             "First reason step-by-step inside <think>...</think> tags about the protocol specification "
             "and CPSA 4.4.9 JSON-IR invariants, then immediately after </think> emit ONLY the raw, valid "
-            "CPSAProtocolSpecification JSON object (no markdown fences).\n\n"
-            + stage2_prompt
+            "CPSAProtocolSpecification JSON object (omitting null and empty-default fields, no markdown fences).\n\n"
+            f"{stage2_body}\n\n"
+            "CRITICAL OUTPUT FORMAT REQUIREMENT:\n"
+            "You MUST return ONLY a valid JSON object matching this exact schema "
+            "(return a populated JSON instance, NOT the schema itself):\n"
+            f"{schema_str}"
         )
-    schema_str = json.dumps(CPSAProtocolSpecification.model_json_schema(), indent=2)
     return (
         f"{SFT_JSON_COMPACT_SYSTEM_PROMPT}\n\n"
         f"REQUIRED CPSAProtocolSpecification JSON SCHEMA (return a populated JSON instance, NOT the schema):\n"
@@ -117,18 +165,177 @@ def build_json_sft_system_prompt(json_system_prompt_mode: str = "schema") -> str
     )
 
 
-def _serialize_protocol_ast_json(ast_obj: Any, validate: bool = True) -> str:
-    """Serializes a CPSAProtocolSpecification dict into raw pretty-printed JSON (indent=2, no fences)."""
+def _clean_herald_comment(
+    raw_herald: Optional[str],
+    rfc_title: str = "",
+    protocol_name: str = "",
+    replace_with_title: bool = True,
+) -> Optional[str]:
+    """Handles pipeline repair-log text in `herald_comment` / `(herald ...)` while preserving
+    any clean natural protocol title untouched.
+
+    When `replace_with_title=True` (required for `.scm` `(herald "...")` syntax), dirty repair logs
+    are replaced with a clean protocol title. When `replace_with_title=False` (JSON IR), dirty repair
+    logs are dropped (`None`) so the IR compiler emits its clean default title and DPO pairs never
+    diverge on repair-only herald strings.
+    """
+    if raw_herald is None:
+        return None
+    text = str(raw_herald).strip()
+    if not text:
+        return None
+    if _HERALD_REPAIR_REGEX.search(text):
+        if not replace_with_title:
+            return None
+        base_label = _clean_rfc_title(rfc_title) if rfc_title else ""
+        if not base_label or base_label == "Unknown Protocol":
+            base_label = (protocol_name or "Protocol").strip()
+        base_label = re.sub(r'[\r\n"]+', " ", base_label)
+        base_label = re.sub(r"\s+", " ", base_label).strip()
+        if len(base_label) > 110:
+            base_label = base_label[:107].rstrip() + "..."
+        return f"{base_label} Protocol Verification Suite"
+    return text
+
+
+def _clean_scm_herald_repair_logs(
+    scm_text: str,
+    rfc_title: str = "",
+    protocol_name: str = "",
+) -> str:
+    """Replaces pipeline repair-log text inside `(herald \"...\" ...)` using a Scheme string parser
+    while preserving clean natural herald titles and any `(algebra ...)` / search options untouched.
+    """
+    text = str(scm_text or "")
+    m = re.search(r'\(herald\s+"', text)
+    if not m:
+        return text
+    q_start = m.end() - 1
+    i = q_start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            break
+        i += 1
+    if i < n and text[i] == '"':
+        raw_title = text[q_start + 1 : i]
+        cleaned_title = _clean_herald_comment(raw_title, rfc_title=rfc_title, protocol_name=protocol_name)
+        if cleaned_title and cleaned_title != raw_title:
+            safe_title = cleaned_title.replace("\\", "/").replace('"', "'")
+            return text[: q_start + 1] + safe_title + text[i:]
+    return text
+
+
+def compute_spec_body_sha256(target_text: str, target_format: str = "scm") -> str:
+    """Computes a herald-invariant SHA-256 digest of the protocol body (excluding herald title text)
+    so exact protocol repeats can be detected across models regardless of each model's herald string.
+    """
+    fmt = _normalize_target_format(target_format)
+    text = (target_text or "").strip()
+    if not text:
+        return ""
+    if fmt == "json":
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                body_obj = {k: v for k, v in obj.items() if k != "herald_comment"}
+                canonical = json.dumps(body_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        except Exception:
+            pass
+        canonical = re.sub(r"\s+", " ", text)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    # For .scm, strip archival headers and mask only the quoted title inside `(herald "..." ...)`
+    body = _strip_archival_scm_headers(text)
+    m = re.search(r'\(herald\s+"', body)
+    if m:
+        q_start = m.end() - 1
+        i = q_start + 1
+        n = len(body)
+        while i < n:
+            ch = body[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                break
+            i += 1
+        if i < n and body[i] == '"':
+            body = body[: q_start + 1] + body[i:]
+    canonical = re.sub(r"\s+", " ", body).strip()
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _strip_empty_and_gatekeeper_fields(obj: Any, is_top_level: bool = False) -> Any:
+    """Fallback normalizer matching `model_dump(exclude_none=True, exclude_defaults=True)` when
+    an invalid `rejected_ast` cannot pass strict Pydantic validation.
+    """
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if is_top_level and k in _STAGE2_GATEKEEPER_KEYS:
+                continue
+            if v is None:
+                continue
+            sub = _strip_empty_and_gatekeeper_fields(v, is_top_level=False)
+            if sub in ([], {}) and k not in ("roles", "skeletons", "variables", "trace", "strands"):
+                continue
+            cleaned[k] = sub
+        return cleaned
+    if isinstance(obj, list):
+        return [_strip_empty_and_gatekeeper_fields(item, is_top_level=False) for item in obj]
+    return obj
+
+
+def _serialize_protocol_ast_json(
+    ast_obj: Any,
+    validate: bool = True,
+    rfc_title: str = "",
+    protocol_name: str = "",
+) -> str:
+    """Serializes a CPSAProtocolSpecification dict into compact, clean pretty-printed JSON
+    (`exclude_none=True, exclude_defaults=True`, keeping `message_algebra` and `send`/`recv`
+    `channel` explicit, stripping Stage-3 repair logs from `herald_comment` while preserving clean
+    herald titles untouched). Applied identically to chosen and rejected DPO targets to prevent
+    key-presence reward hacking.
+    """
     if not isinstance(ast_obj, dict) or not ast_obj:
         return ""
-    payload: Dict[str, Any] = ast_obj
+    work = copy.deepcopy(ast_obj)
+    if "herald_comment" in work:
+        cleaned_herald = _clean_herald_comment(
+            work.get("herald_comment"),
+            rfc_title=rfc_title,
+            protocol_name=protocol_name or str(work.get("protocol_name") or ""),
+            replace_with_title=False,
+        )
+        if cleaned_herald is None:
+            work.pop("herald_comment", None)
+        else:
+            work["herald_comment"] = cleaned_herald
+
+    payload: Dict[str, Any]
     if validate:
         try:
-            validated = CPSAProtocolSpecification.model_validate(ast_obj)
-            payload = validated.model_dump()
+            validated = CPSAProtocolSpecification.model_validate(work)
+            payload = validated.model_dump(exclude_none=True, exclude_defaults=True)
+            # Keep message_algebra explicit for both basic and diffie-hellman protocols
+            payload["message_algebra"] = validated.message_algebra
+            # Keep channel explicit on send/recv trace events even when it matches default "ch"
+            for raw_role, out_role in zip(validated.roles, payload.get("roles", [])):
+                for raw_ev, out_ev in zip(raw_role.trace, out_role.get("trace", [])):
+                    if raw_ev.direction in ("send", "recv") and raw_ev.channel:
+                        out_ev["channel"] = raw_ev.channel
         except Exception as exc:
-            logger.debug("Using raw AST dict without strict CPSAProtocolSpecification validation: %s", exc)
-            payload = ast_obj
+            logger.debug("Using fallback normalized AST dict after CPSAProtocolSpecification validation error: %s", exc)
+            payload = _strip_empty_and_gatekeeper_fields(work, is_top_level=True)
+    else:
+        payload = _strip_empty_and_gatekeeper_fields(work, is_top_level=True)
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
@@ -333,14 +540,67 @@ class CPSAHindsightReasoningSignature(dspy.Signature):
     )
 
 
-class CPSAHindsightThinkModule(dspy.Module):
-    """DSPy Module wrapping CPSAHindsightReasoningSignature for provider-agnostic <think> generation."""
+class CPSAHindsightJsonReasoningSignature(dspy.Signature):
+    """Synthesize a forward-looking, first-person MITRE CPSA 4.4.9 JSON-IR <think> deduction trace from an RFC slice.
+    Write strictly as if you are designing the CPSAProtocolSpecification JSON IR from scratch while reading the RFC.
+    NEVER emit raw Lisp/Scheme S-expressions and NEVER mention 'compiler backtracking history', 'preskeleton verdicts',
+    'provided JSON', or any post-hoc verification results; instead use exact JSON-IR fields, variable sorts,
+    prefix operator arrays (['enc', ..., key], ['cat', ...], ['exp', ['gen'], 'x']), and natural self-checks.
+    """
 
-    def __init__(self, prompt_filename: str = PROMPT_THINK_SYNTHESIZER) -> None:
+    rfc_context_and_slice: str = dspy.InputField(
+        desc="RFC ID, Title, Participating Principals, Selected Sections, and Verbatim RFC Specification Slice"
+    )
+    target_cpsa_identifiers_and_terms: str = dspy.InputField(
+        desc="Exact CPSAProtocolSpecification JSON-IR fields, variable sorts, trace prefix arrays, and skeletons that your forward-looking reasoning must derive"
+    )
+    cpsa_invariants_and_self_checks: str = dspy.InputField(
+        desc="CPSA 4.4.9 sort, executability, and origination pitfalls to weave in as 'Wait, let me verify...' self-correction thoughts"
+    )
+    step1_protocol_and_algebra: str = dspy.OutputField(
+        desc="Step 1: First-person deduction of protocol_name, herald_comment, roles, and why message_algebra is basic or diffie-hellman"
+    )
+    step2_principals_and_variables: str = dspy.OutputField(
+        desc="Step 2: First-person mapping of RFC fields to every exact JSON-IR variables entry ({name, sort, rfc_field})"
+    )
+    step3_message_flow_and_terms: str = dspy.OutputField(
+        desc="Step 3: First-person derivation of each role's ordered trace array ({direction, channel, message_term}) using exact JSON prefix arrays (['cat', ...], ['enc', ..., key], ['exp', ['gen'], ...]) with zero Lisp syntax"
+    )
+    step4_compiler_backtracking_and_invariants: str = dspy.OutputField(
+        desc="Step 4: First-person self-check ('Wait, let me check CPSA rules...') verifying unique_originating, unique_generated, non_originating, inputs destructibility, and Equation 10.1 key sorts"
+    )
+    step5_preskeleton_verdicts_and_goals: str = dspy.OutputField(
+        desc="Step 5: First-person construction of primary_secrecy_goals and skeletons (participant POV skeletons without listeners and secrecy skeleton with listeners + non_originating)"
+    )
+    full_thinking_monologue: str = dspy.OutputField(
+        desc="Complete, detailed first-person JSON-IR reasoning monologue integrating all exact variable names, sorts, JSON prefix arrays, and 'Wait, let me check...' self-corrections from Steps 1-5 with zero Lisp S-expressions"
+    )
+
+
+class CPSAHindsightThinkModule(dspy.Module):
+    """DSPy Module wrapping CPSAHindsightReasoningSignature / CPSAHindsightJsonReasoningSignature
+    without mutating shared signature classes globally (thread-safe).
+    """
+
+    def __init__(
+        self,
+        prompt_filename: str = PROMPT_THINK_SYNTHESIZER,
+        target_format: str = "scm",
+    ) -> None:
         super().__init__()
-        # Dynamically bind the externalized prompts/07_think_token_synthesizer.md or 09_..._json.md instructions
-        CPSAHindsightReasoningSignature.__doc__ = load_prompt(prompt_filename)
-        self.synthesize = dspy.Predict(CPSAHindsightReasoningSignature)
+        fmt = _normalize_target_format(target_format)
+        base_sig = CPSAHindsightJsonReasoningSignature if fmt == "json" else CPSAHindsightReasoningSignature
+        instructions = load_prompt(prompt_filename)
+        if hasattr(base_sig, "with_instructions"):
+            bound_sig = base_sig.with_instructions(instructions)
+        else:
+            bound_sig = type(
+                f"{base_sig.__name__}_{fmt}",
+                (base_sig,),
+                {"__doc__": instructions},
+            )
+        self.signature = bound_sig
+        self.synthesize = dspy.Predict(bound_sig)
 
     def forward(
         self,
@@ -376,7 +636,8 @@ def _clean_rfc_title(raw_title: Optional[str]) -> str:
 
 
 def _clean_spec_slice(raw_slice: Optional[str]) -> str:
-    """Removes internal corpus harvest header lines (`Document-ID:`, `Source-File: refrences/...`, etc.)
+    """Removes internal corpus harvest and distiller provenance header lines (`Document-ID:`,
+    `Source-File: refrences/...`, `Verbatim-Companion:`, `Verbatim-SHA256:`, `====...====`, etc.)
     from the top of a specification slice before embedding it into SFT prompts.
     """
     text = str(raw_slice or "")
@@ -384,17 +645,19 @@ def _clean_spec_slice(raw_slice: Optional[str]) -> str:
         return ""
     lines = text.splitlines()
     header_key_re = re.compile(
-        r"^(?:Document-ID|Protocol-Title|Source-File|Source-Sections|Standards-Body|Distiller-Model|Paired-Stem)\s*:",
+        r"^(?:Document-ID|Protocol-Title|Source-File|Source-Sections|Standards-Body|Distiller-Model|"
+        r"Paired-Stem|Verbatim-Companion|Debloated-Companion|Verbatim-SHA256)\s*:",
         re.IGNORECASE,
     )
+    divider_re = re.compile(r"^={16,}\s*$")
     idx = 0
-    # Strip contiguous leading metadata header block (within first 16 lines)
-    while idx < min(len(lines), 16):
+    # Strip contiguous leading metadata header block (within first 20 lines)
+    while idx < min(len(lines), 20):
         stripped = lines[idx].strip()
         if not stripped:
             idx += 1
             continue
-        if header_key_re.match(stripped):
+        if header_key_re.match(stripped) or divider_re.match(stripped):
             idx += 1
             continue
         break
@@ -502,21 +765,22 @@ def _extract_compiler_backtracking_summary(
     if fmt == "json":
         if algebra == "diffie-hellman":
             lines.append(
-                "- Proactive DH self-check ('Wait—let me verify CPSA's Diffie-Hellman exponent rules...'): "
+                "- Proactive DH self-check ('Wait, let me verify CPSA Diffie-Hellman exponent rules...'): "
                 "any fresh private exponent sent in `[\"exp\", [\"gen\"], \"x\"]` must have sort `\"rndx\"` "
                 "and appear in `unique_generated` (never `unique_originating` or `inputs`), while the peer "
                 "receiving that public share must declare its exponent variable with sort `\"expt\"`."
             )
         else:
             lines.append(
-                "- Proactive basic-algebra self-check ('Wait—let me verify CPSA Equation 10.1 and roletran rules...'): "
-                "encryption keys at the end of `[\"enc\", ..., key]` must have sort `\"skey\"` or `\"akey\"` (never `\"mesg\"`), "
+                "- Proactive basic-algebra self-check ('Wait, let me verify CPSA Equation 10.1 and executability rules...'): "
+                "encryption keys at the end of `[\"enc\", ..., key]` must be `\"skey\"`, `\"akey\"`, or a valid key constructor "
+                "(`[\"ltk\", ...]`, `[\"pubk\", ...]`, `[\"privk\", ...]`, `[\"invk\", ...]`, `[\"hash\", ...]`), never `\"mesg\"`, "
                 "and `inputs` must include trace channels and pre-known keys without overlapping `unique_originating`."
             )
 
         lines.append(
-            "- Proactive 3-POV Skeleton self-check: construct separate participant POV skeletons (`strands` with "
-            "empty `listeners: []`) to test multi-strand authentication, and a dedicated secrecy skeleton combining "
+            "- Proactive 3-POV Skeleton self-check: construct separate participant POV skeletons (`strands` omitting "
+            "`listeners`) to test multi-strand authentication, and a dedicated secrecy skeleton combining "
             "`listeners` with `non_originating` (never placing a `non_originating` long-term key inside `listeners`)."
         )
         return "\n".join(lines)
@@ -557,8 +821,15 @@ def _compile_deterministic_json_reasoning_steps(trajectory_data: Dict[str, Any])
     final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast") or {}
     algebra = final_ast.get("message_algebra") or rfc_meta.get("algebra", "basic")
     protocol_name = final_ast.get("protocol_name") or rfc_meta.get("protocol_name") or "protocol"
-    herald_comment = (final_ast.get("herald_comment") or "").strip()
     clean_title = _clean_rfc_title(rfc_title)
+    herald_comment = (
+        _clean_herald_comment(
+            final_ast.get("herald_comment"),
+            rfc_title=clean_title,
+            protocol_name=protocol_name,
+        )
+        or ""
+    ).strip()
     roles = final_ast.get("roles", [])
     skeletons = final_ast.get("skeletons", [])
 
@@ -627,9 +898,9 @@ def _compile_deterministic_json_reasoning_steps(trajectory_data: Dict[str, Any])
     stage5 = trajectory_data.get("stage5_preflight_gate", {})
     stage6 = trajectory_data.get("stage6_cpsa4_solver", {})
     for att in stage5.get("repair_attempts", []):
-        diag = _clean_compiler_diagnostic(
+        diag = _humanize_compiler_diagnostic(
             att.get("parsed_diagnostic") or att.get("raw_stderr"),
-            fallback="an executability error",
+            fallback="a role executability error",
         )
         diag_lower = diag.lower()
         if "rndx" in diag_lower or "expt" in diag_lower or "expts must" in diag_lower:
@@ -645,7 +916,7 @@ def _compile_deterministic_json_reasoning_steps(trajectory_data: Dict[str, Any])
         elif "mesg" in diag_lower:
             remedy = (
                 'Per MITRE CPSA Equation 10.1, encryption keys at the end of `["enc", ..., key]` must have sort '
-                '`"skey"` or `"akey"`, never `"mesg"`.'
+                '`"skey"`, `"akey"`, or a valid key constructor, never `"mesg"`.'
             )
         else:
             remedy = (
@@ -653,16 +924,16 @@ def _compile_deterministic_json_reasoning_steps(trajectory_data: Dict[str, Any])
                 "or listed in `inputs` without overlapping `unique_originating` / `unique_generated`."
             )
         backtrack_notes.append(
-            f"Wait—let me check pre-flight role executability (`{stage5.get('validator_binary', 'cpsa4roletran')}`): "
-            f"a naive JSON specification would trigger `{diag}`. {remedy}"
+            f"Wait, let me check role executability invariants: "
+            f"a naive JSON specification would violate `{diag}`. {remedy}"
         )
     for att in stage6.get("repair_attempts", []):
-        diag = _clean_compiler_diagnostic(
+        diag = _humanize_compiler_diagnostic(
             att.get("parsed_diagnostic") or att.get("raw_stderr"),
-            fallback="solver rejection",
+            fallback="a sort or origination conflict",
         )
         backtrack_notes.append(
-            f"Hold on—when `cpsa4` evaluates the search space, we must avoid `{diag}` "
+            f"Hold on, when evaluating the strand-space search, we must avoid `{diag}` "
             f"by aligning variable `sort` declarations and origination lists across `roles` and `skeletons`."
         )
 
@@ -689,13 +960,13 @@ def _compile_deterministic_json_reasoning_steps(trajectory_data: Dict[str, Any])
 
     if algebra == "diffie-hellman":
         backtrack_notes.append(
-            'Wait—let me verify CPSA\'s Diffie-Hellman exponent discipline in the JSON IR: any exponent chosen freshly '
+            'Wait, let me verify CPSA Diffie-Hellman exponent discipline in the JSON IR: any exponent chosen freshly '
             'by a role and sent first in `["exp", ["gen"], "x"]` must have sort `"rndx"` and appear in `unique_generated`, '
             'whereas the peer role receiving that public share must declare its exponent variable with sort `"expt"`.'
         )
     else:
         backtrack_notes.append(
-            'Wait—let me verify MITRE CPSA Equation 10.1 and `cpsa4roletran` invariants in the JSON IR: no variable of '
+            'Wait, let me verify MITRE CPSA Equation 10.1 and role executability invariants in the JSON IR: no variable of '
             'sort `"mesg"` is used as the encryption key in `["enc", ..., key]`, and each role\'s `inputs` contains its '
             'trace channels and initial keys without overlapping `unique_originating`.'
         )
@@ -716,8 +987,8 @@ def _compile_deterministic_json_reasoning_steps(trajectory_data: Dict[str, Any])
             )
         else:
             skel_notes.append(
-                f"Skeleton {idx + 1} ({s_desc}): pure participant POV setting `strands` for {strands_str} with "
-                f"`listeners: []`{non_orig_clause} so `cpsa4` can realize multi-strand authenticated shapes."
+                f"Skeleton {idx + 1} ({s_desc}): pure participant POV setting `strands` for {strands_str} and "
+                f"omitting `listeners`{non_orig_clause} so CPSA can realize multi-strand authenticated shapes."
             )
     step5 = " ".join(skel_notes) if skel_notes else "We populate `skeletons` with participant POV and secrecy preskeletons."
 
@@ -929,20 +1200,35 @@ def compile_deterministic_reasoning_steps(
 
 
 def _sanitize_hindsight_leakage(text: str) -> str:
-    """Removes any accidental references to pre-supplied AST/trajectory artifacts or raw Haskell compiler dumps."""
+    """Removes any accidental references to pre-supplied AST/JSON/trajectory artifacts or raw Haskell compiler dumps."""
     banned_patterns = [
         (
-            r"(?i)\bin the (?:provided|given|supplied) (?:final_ast|initial_ast|final_scm|initial_scm|ast|scm|trajectory|scaffold)\b",
+            r"(?i)\bin the (?:provided|given|supplied|target|verified) "
+            r"(?:final_ast|initial_ast|final_scm|initial_scm|ast|scm|trajectory|scaffold|"
+            r"json(?:\s+ir)?|cpsaprotocolspecification(?:\s+json(?:\s+ir)?)?)\b",
             "in our CPSA model",
         ),
         (
-            r"(?i)\blooking at the (?:provided|given|supplied) (?:final_ast|initial_ast|final_scm|initial_scm|ast|scm|code|solution)\b",
+            r"(?i)\blooking at the (?:provided|given|supplied|target|verified) "
+            r"(?:final_ast|initial_ast|final_scm|initial_scm|ast|scm|code|solution|"
+            r"json(?:\s+ir)?|cpsaprotocolspecification(?:\s+json(?:\s+ir)?)?)\b",
             "analyzing the protocol structure",
         ),
+        (
+            r"(?i)\b(?:matches|matching|follow|following|replicate|replicating)\s+the\s+"
+            r"(?:target|provided|given|supplied|verified)\s+"
+            r"(?:json(?:\s+ir)?|ast|\.?scm|cpsaprotocolspecification(?:\s+json(?:\s+ir)?)?)\b",
+            "consistent with our CPSA specification",
+        ),
+        (
+            r"(?i)\b(?:target|ground-truth|reference|provided|given|supplied)\s+"
+            r"(?:scaffold|json\s+ir|cpsaprotocolspecification\s+json(?:\s+ir)?)\b",
+            "CPSA specification",
+        ),
+        (r"(?i)\bthe\s+(?:provided|given|supplied|target)\s+json\b", "our JSON specification"),
         (r"(?i)\baccording to the trajectory metadata\b", "by CPSA's strand-space semantics"),
-        (r"(?i)\bthe compiler backtracking history (?:indicates|shows) that\b", "Wait—let me verify CPSA's compiler invariants:"),
+        (r"(?i)\bthe compiler backtracking history (?:indicates|shows) that\b", "Wait, let me verify CPSA's compiler invariants:"),
         (r"(?i)\bthe preskeleton verdicts confirm that\b", "To verify our security goals in CPSA,"),
-        (r"(?i)\b(?:target|ground-truth|reference|provided)\s+scaffold\b", "CPSA specification"),
         (r"\[G\s*\(fromList\s*\[.*?\]\)\]\s*", ""),
         (r'Id\s*\(\d+,\s*"([^"]+)"\)', r"`\1`"),
         (r"\bmkVar:\s*", ""),
@@ -955,6 +1241,11 @@ def _sanitize_hindsight_leakage(text: str) -> str:
     cleaned = re.sub(r"^\s*<think>\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*</think>\s*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
+
+
+_RAW_LISP_LEAK_RE = re.compile(
+    r"\(\s*(?:defprotocol|defrole|defskeleton|defstrandmax|defstrand|deflistener|herald)\b"
+)
 
 
 def _compose_comprehensive_monologue(
@@ -982,9 +1273,16 @@ def _compose_comprehensive_monologue(
         )
         step3_has_trace = any(tok in steps.step3_message_flow_and_terms for tok in ('"send"', '"recv"', "message_term"))
         mono_has_trace = any(tok in monologue for tok in ('"send"', '"recv"', '"load"', "message_term", "trace"))
+        mono_has_lisp = bool(_RAW_LISP_LEAK_RE.search(monologue))
+        joined_parts = "\n\n".join(p for p in parts if p)
+        parts_have_lisp = bool(_RAW_LISP_LEAK_RE.search(joined_parts))
+        if mono_has_lisp:
+            logger.warning("Detected raw Lisp S-expression leakage inside JSON-mode <think> monologue.")
+            if not parts_have_lisp and joined_parts:
+                return joined_parts
         if has_json_ir and (mono_has_trace or not step3_has_trace) and len(monologue) >= max(300, int(0.55 * steps_sum)):
             return monologue
-        return "\n\n".join(p for p in parts if p)
+        return joined_parts
 
     has_sexpr = any(
         tok in monologue
@@ -1074,13 +1372,25 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
 
     final_out = trajectory_data.get("final_verified_output", {})
     final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
-    final_ast_pretty = _serialize_protocol_ast_json(final_ast, validate=True)
+    protocol_name_meta = rfc_meta.get("protocol_name") or (
+        final_ast.get("protocol_name", "") if isinstance(final_ast, dict) else ""
+    )
+    final_ast_pretty = _serialize_protocol_ast_json(
+        final_ast,
+        validate=True,
+        rfc_title=rfc_title,
+        protocol_name=protocol_name_meta,
+    )
     raw_scm = (
         final_out.get("final_scm_with_header")
         or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
         or ""
     )
-    final_scm_clean = _strip_archival_scm_headers(raw_scm)
+    final_scm_clean = _clean_scm_herald_repair_logs(
+        _strip_archival_scm_headers(raw_scm),
+        rfc_title=rfc_title,
+        protocol_name=protocol_name_meta,
+    )
 
     rfc_context_and_slice = (
         f"Protocol ID: {rfc_id}\n"
@@ -1099,17 +1409,18 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
     backtracking_history = _extract_compiler_backtracking_summary(trajectory_data, target_format=fmt)
 
     # Primary path: Single-call LiteLLM JSON-schema completion with 3x transient retry + cost tracking
+    schema_cls = SynthesizedJsonReasoningSteps if fmt == "json" else SynthesizedReasoningSteps
     system_prompt = build_schema_system_prompt(
         prompt_file,
-        SynthesizedReasoningSteps,
+        schema_cls,
     )
     if fmt == "json":
         user_prompt = (
             f"{rfc_context_and_slice}\n\n"
             f"Compiler & Solver Backtracking Points to Include as Internal Self-Checks:\n{backtracking_history}\n\n"
             f"Target CPSAProtocolSpecification JSON IR (Derive every field, variable sort, JSON prefix term array, "
-            f"and skeleton below organically from the protocol specification text above using JSON-IR syntax only—"
-            f"zero Lisp .scm S-expressions—and never mention that a reference was supplied):\n{verified_scaffold}"
+            f"and skeleton below organically from the protocol specification text above using JSON-IR syntax only, "
+            f"with zero Lisp .scm S-expressions, and never mention that a reference was supplied):\n{verified_scaffold}"
         )
     else:
         user_prompt = (
@@ -1236,7 +1547,7 @@ def synthesize_reasoning_steps_via_dspy_or_llm(
         )
         lm_params = {k: v for k, v in llm_kwargs.items() if k != "model"}
         dspy_lm = dspy.LM(model=llm_kwargs["model"], **lm_params)
-        module = CPSAHindsightThinkModule(prompt_filename=prompt_file)
+        module = CPSAHindsightThinkModule(prompt_filename=prompt_file, target_format=fmt)
         adapter = dspy.JSONAdapter() if hasattr(dspy, "JSONAdapter") else None
         ctx = dspy.context(lm=dspy_lm, adapter=adapter) if adapter else dspy.context(lm=dspy_lm)
         with ctx:
@@ -1277,16 +1588,17 @@ def _build_sft_and_dpo_records(
     trajectory_data: Dict[str, Any],
     thinking_block: str,
     target_format: str = "scm",
-    json_system_prompt_mode: str = "schema",
+    json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
 ) -> Tuple[List[Dict[str, str]], List[DPOContrastivePair]]:
     """Constructs the clean 3-turn SFT chat payload (free of post-hoc solver headers and scraper noise)
-    and compiler-verified DPO contrastive pairs sharing identical `<think>` prefixes to prevent
-    length/format reward hacking.
+    and compiler-verified DPO contrastive pairs sharing identical `<think>` prefixes and symmetric
+    target serialization to prevent length/format/schema-key reward hacking.
     """
     fmt = _normalize_target_format(target_format)
     rfc_meta = trajectory_data.get("rfc_metadata", {})
     rfc_id = rfc_meta.get("rfc_id", "Unknown RFC")
     rfc_title = _clean_rfc_title(rfc_meta.get("rfc_title"))
+    protocol_name_meta = rfc_meta.get("protocol_name", "")
     raw_slice = (
         rfc_meta.get("rfc_style_slice")
         or rfc_meta.get("debloated_rfc_slice")
@@ -1297,7 +1609,12 @@ def _build_sft_and_dpo_records(
     final_out = trajectory_data.get("final_verified_output", {})
     if fmt == "json":
         final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
-        final_target_clean = _serialize_protocol_ast_json(final_ast, validate=True)
+        final_target_clean = _serialize_protocol_ast_json(
+            final_ast,
+            validate=True,
+            rfc_title=rfc_title,
+            protocol_name=protocol_name_meta,
+        )
         if not final_target_clean:
             raise ValueError(
                 f"Cannot build JSON-target SFT/DPO record for {rfc_id}: trajectory has neither final_ast nor initial_ast."
@@ -1313,7 +1630,11 @@ def _build_sft_and_dpo_records(
             or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
             or ""
         )
-        final_target_clean = _strip_archival_scm_headers(raw_final_scm)
+        final_target_clean = _clean_scm_herald_repair_logs(
+            _strip_archival_scm_headers(raw_final_scm),
+            rfc_title=rfc_title,
+            protocol_name=protocol_name_meta,
+        )
         system_prompt = SFT_SYSTEM_PROMPT
         user_message = (
             f"Synthesize a formally verified MITRE CPSA 4.4.9 specification for {rfc_id} ({rfc_title}) "
@@ -1338,9 +1659,20 @@ def _build_sft_and_dpo_records(
         stage_obj = trajectory_data.get(stage_key, {})
         for att in stage_obj.get("repair_attempts", []):
             if fmt == "json":
-                rejected_target_clean = _serialize_protocol_ast_json(att.get("rejected_ast"), validate=False)
+                # Validate & normalize rejected_ast identically to chosen final_ast so schema-default
+                # keys never create a spurious DPO shortcut (falls back safely if invalid).
+                rejected_target_clean = _serialize_protocol_ast_json(
+                    att.get("rejected_ast"),
+                    validate=True,
+                    rfc_title=rfc_title,
+                    protocol_name=protocol_name_meta,
+                )
             else:
-                rejected_target_clean = _strip_archival_scm_headers(att.get("rejected_scm") or "")
+                rejected_target_clean = _clean_scm_herald_repair_logs(
+                    _strip_archival_scm_headers(att.get("rejected_scm") or ""),
+                    rfc_title=rfc_title,
+                    protocol_name=protocol_name_meta,
+                )
             if not rejected_target_clean or rejected_target_clean == final_target_clean:
                 continue
             diag = _clean_compiler_diagnostic(
@@ -1549,7 +1881,7 @@ def _can_reuse_existing_think(
     if existing.target_format != fmt:
         return False
     if fmt == "json" and json_system_prompt_mode is not None:
-        if (existing.json_system_prompt_mode or "schema") != _normalize_json_system_prompt_mode(json_system_prompt_mode):
+        if (existing.json_system_prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE) != _normalize_json_system_prompt_mode(json_system_prompt_mode):
             return False
     # If explicitly requesting LLM synthesis, upgrade deterministic stubs instead of skipping them
     if mode == "llm" and existing.synthesis_mode == "deterministic_ast_compiler":
@@ -1699,6 +2031,7 @@ def _write_companion_training_files(
         "protocol_name": bundle_dict.get("protocol_name", stem),
         "algebra": bundle_dict.get("algebra", "basic"),
         "target_format": fmt,
+        "spec_body_sha256": bundle_dict.get("spec_body_sha256") or "",
         "quality_tier": bundle_dict.get("quality_tier", ""),
         "synthesis_mode": bundle_dict.get("synthesis_mode", ""),
         "synthesis_model": bundle_dict.get("synthesis_model") or "",
@@ -1719,7 +2052,7 @@ def generate_think_for_trajectory(
     overwrite: bool = False,
     output_dir: Optional[Path] = None,
     target_format: str = "scm",
-    json_system_prompt_mode: str = "schema",
+    json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
 ) -> Path:
     """Reads `<protocol>_trajectory.json`, synthesizes `<think>` tokens, writes `<protocol>_think*.json`
     (plus companion `_train.txt`, `_sft.jsonl`, and in JSON mode `<protocol>_spec.json`) into `output_dir`
@@ -1762,11 +2095,17 @@ def generate_think_for_trajectory(
         if fmt == "json" and spec_json_filename and not (dest_dir / spec_json_filename).exists():
             try:
                 traj_data_reuse = json.loads(trajectory_json_path.read_text(encoding="utf-8"))
+                reuse_meta = traj_data_reuse.get("rfc_metadata", {})
                 reuse_ast = (
                     traj_data_reuse.get("final_verified_output", {}).get("final_ast")
                     or traj_data_reuse.get("stage2_initial_extraction", {}).get("initial_ast")
                 )
-                reuse_json = _serialize_protocol_ast_json(reuse_ast, validate=True)
+                reuse_json = _serialize_protocol_ast_json(
+                    reuse_ast,
+                    validate=True,
+                    rfc_title=_clean_rfc_title(reuse_meta.get("rfc_title")),
+                    protocol_name=reuse_meta.get("protocol_name", stem),
+                )
                 if reuse_json:
                     (dest_dir / spec_json_filename).write_text(reuse_json + "\n", encoding="utf-8")
             except Exception:
@@ -1812,19 +2151,20 @@ def generate_think_for_trajectory(
         trajectory_data,
         thinking_block,
         target_format=fmt,
-        json_system_prompt_mode=prompt_mode or "schema",
+        json_system_prompt_mode=prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE,
     )
 
-    if fmt == "json" and spec_json_filename:
-        final_ast = (
-            trajectory_data.get("final_verified_output", {}).get("final_ast")
-            or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
-        )
-        pretty_spec = _serialize_protocol_ast_json(final_ast, validate=True)
-        if pretty_spec:
-            (dest_dir / spec_json_filename).write_text(pretty_spec + "\n", encoding="utf-8")
-
     rfc_meta = trajectory_data.get("rfc_metadata", {})
+    clean_title = _clean_rfc_title(rfc_meta.get("rfc_title"))
+    protocol_name_val = rfc_meta.get("protocol_name", stem)
+
+    assistant_content = sft_messages[2]["content"] if len(sft_messages) >= 3 else ""
+    target_payload_text = assistant_content.split("</think>", 1)[1].strip() if "</think>" in assistant_content else ""
+    spec_body_sha256 = compute_spec_body_sha256(target_payload_text, target_format=fmt)
+
+    if fmt == "json" and spec_json_filename and target_payload_text:
+        (dest_dir / spec_json_filename).write_text(target_payload_text + "\n", encoding="utf-8")
+
     quality_tier = trajectory_data.get("quality_assessment", {}).get("quality_tier", "REJECTED")
     now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1833,8 +2173,8 @@ def generate_think_for_trajectory(
         run_id=trajectory_data.get("run_id", f"{stem}_{now_utc}"),
         timestamp_utc=now_utc,
         rfc_id=rfc_meta.get("rfc_id", "Unknown RFC"),
-        rfc_title=_clean_rfc_title(rfc_meta.get("rfc_title")),
-        protocol_name=rfc_meta.get("protocol_name", stem),
+        rfc_title=clean_title,
+        protocol_name=protocol_name_val,
         algebra=rfc_meta.get("algebra", "basic"),
         quality_tier=quality_tier,
         synthesis_mode=synthesis_mode,
@@ -1844,6 +2184,7 @@ def generate_think_for_trajectory(
         target_scm_file=scm_filename,
         target_json_file=spec_json_filename,
         json_system_prompt_mode=prompt_mode,
+        spec_body_sha256=spec_body_sha256,
         reasoning_steps=reasoning_steps,
         thinking_block=thinking_block,
         sft_messages=sft_messages,
@@ -1891,7 +2232,7 @@ def process_targets(
     max_rounds: int = 3,
     retry_cooldown_seconds: float = 5.0,
     target_format: str = "scm",
-    json_system_prompt_mode: str = "schema",
+    json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
 ) -> List[Path]:
     """Processes one or more run directories, `metadata_index.json` files, RFC directories,
     or `*_trajectory.json` files with multi-threaded concurrency, per-protocol fault isolation,
@@ -2059,7 +2400,7 @@ def process_targets(
                     overwrite=overwrite,
                     output_dir=dest_dir,
                     target_format=fmt,
-                    json_system_prompt_mode=prompt_mode or "schema",
+                    json_system_prompt_mode=prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE,
                 )
                 effective_dir = dest_dir
                 active_names = bundle_names
@@ -2080,7 +2421,7 @@ def process_targets(
                         run_root_dir=run_root_dir,
                         overwrite=overwrite,
                         target_format=fmt,
-                        json_system_prompt_mode=prompt_mode or "schema",
+                        json_system_prompt_mode=prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE,
                     )
                 effective_dir = rfc_dir
                 active_names = inplace_names
@@ -2101,6 +2442,14 @@ def process_targets(
             prompt_chars = sum(len(m.get("content", "")) for m in sft_msgs[:2])
             completion_chars = len(sft_msgs[-1].get("content", ""))
             est_total_tokens = (prompt_chars + completion_chars) // 4
+            spec_body_sha = think_data.get("spec_body_sha256") or ""
+            if not spec_body_sha and len(sft_msgs) >= 3:
+                asst_body = sft_msgs[-1].get("content", "")
+                if "</think>" in asst_body:
+                    spec_body_sha = compute_spec_body_sha256(
+                        asst_body.split("</think>", 1)[1].strip(),
+                        target_format=think_data.get("target_format", fmt),
+                    )
 
             sft_rec = {
                 "run_id": think_data["run_id"],
@@ -2108,6 +2457,7 @@ def process_targets(
                 "protocol_name": think_data["protocol_name"],
                 "algebra": think_data["algebra"],
                 "target_format": think_data.get("target_format", fmt),
+                "spec_body_sha256": spec_body_sha,
                 "quality_tier": think_data["quality_tier"],
                 "synthesis_mode": think_data.get("synthesis_mode", ""),
                 "synthesis_model": think_data.get("synthesis_model") or "",
@@ -2138,6 +2488,7 @@ def process_targets(
                 "protocol_name": think_data["protocol_name"],
                 "algebra": think_data["algebra"],
                 "target_format": think_data.get("target_format", fmt),
+                "spec_body_sha256": spec_body_sha,
                 "quality_tier": think_data["quality_tier"],
                 "synthesis_mode": think_data.get("synthesis_mode", ""),
                 "synthesis_model": think_data.get("synthesis_model") or "",
@@ -2355,7 +2706,7 @@ def process_run_directory(
     workers: int = 1,
     max_rounds: int = 3,
     target_format: str = "scm",
-    json_system_prompt_mode: str = "schema",
+    json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
 ) -> List[Path]:
     """Processes a timestamped run directory (via `metadata_index.json`), an RFC directory,
     or a single `<protocol>_trajectory.json` file, generating `<protocol>_think*.json` files

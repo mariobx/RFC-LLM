@@ -10,16 +10,28 @@ from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
 from src.generate_think.cli import resolve_output_bundle_dir
-from src.generate_think.think_schema import SynthesizedReasoningSteps, ThinkArtifactBundle
+from src.generate_think.think_schema import (
+    SynthesizedJsonReasoningSteps,
+    SynthesizedReasoningSteps,
+    ThinkArtifactBundle,
+)
+from src.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
 from src.system_config import SYSTEM_CONFIG
 from src.generate_think.dspy_think_synthesizer import (
+    CPSAHindsightJsonReasoningSignature,
+    CPSAHindsightReasoningSignature,
+    CPSAHindsightThinkModule,
+    _clean_herald_comment,
     _clean_rfc_title,
+    _clean_scm_herald_repair_logs,
     _clean_spec_slice,
     _humanize_compiler_diagnostic,
     _parse_think_synthesizer_json,
     _sanitize_hindsight_leakage,
     _strip_archival_scm_headers,
+    build_json_sft_system_prompt,
     compile_deterministic_reasoning_steps,
+    compute_spec_body_sha256,
     discover_trajectories,
     generate_think_for_trajectory,
     process_run_directory,
@@ -667,10 +679,10 @@ def test_deterministic_json_target_reasoning_and_no_lisp_sexprs():
     assert '{"name": "n", "sort": "text"}' in steps.step2_principals_and_variables
     assert '["enc", "n", "k"]' in steps.step3_message_flow_and_terms
     assert "unique_originating" in steps.step4_compiler_backtracking_and_invariants
-    assert "listeners: []" in steps.step5_preskeleton_verdicts_and_goals
-    # Must reason natively in JSON-IR rather than raw Lisp S-expressions
-    for lisp_tok in ("(defprotocol", "(defrole", "(send ", "(enc ", "(defskeleton"):
-        assert lisp_tok not in steps.full_thinking_monologue
+    assert "omitting `listeners`" in steps.step5_preskeleton_verdicts_and_goals
+    # Must reason natively in JSON-IR rather than raw Lisp S-expressions or CLI binary names
+    for forbidden_tok in ("(defprotocol", "(defrole", "(send ", "(enc ", "(defskeleton", "cpsa4roletran", "`cpsa4`"):
+        assert forbidden_tok not in steps.full_thinking_monologue
 
 
 def test_json_target_inplace_coexistence_with_scm_and_metadata_index(tmp_path: Path):
@@ -855,6 +867,117 @@ def test_json_target_llm_path_uses_json_prompt_template(tmp_path: Path):
     assert "CPSAProtocolSpecification" in sys_msg
     assert "Verified CPSAProtocolSpecification JSON IR:" in usr_msg
     assert "Verified CPSA Scheme (.scm):" not in usr_msg
+    # Schema appended to JSON teacher system prompt must NOT contain contradictory .scm Lisp directives
+    assert "drafts literal CPSA S-expression traces" not in sys_msg
+    assert "omit deflistener" not in sys_msg
+    # Default JSON SFT system prompt mode must be compact (not 42KB schema)
+    bundle = ThinkArtifactBundle.model_validate_json(out_path.read_text(encoding="utf-8"))
+    assert bundle.json_system_prompt_mode == "compact"
+    assert bundle.spec_body_sha256 and len(bundle.spec_body_sha256) == 64
+
+
+def test_json_dpo_symmetric_normalization_and_deduplicated_schema(tmp_path: Path):
+    rfc_dir = tmp_path / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+    traj = _sample_trajectory_with_rejected_ast()
+    # Simulate historical trajectory schema drift: neither raw AST has auth_only_rationale or herald_options
+    traj["final_verified_output"]["final_ast"].pop("auth_only_rationale", None)
+    traj["stage5_preflight_gate"]["repair_attempts"][0]["rejected_ast"].pop("auth_only_rationale", None)
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(traj, indent=2), encoding="utf-8")
+
+    out_path = generate_think_for_trajectory(traj_path, mode="deterministic", target_format="json")
+    bundle = ThinkArtifactBundle.model_validate_json(out_path.read_text(encoding="utf-8"))
+    assert len(bundle.dpo_contrastive_pairs) == 1
+
+    chosen_json = bundle.sft_messages[2]["content"].split("</think>", 1)[1].strip()
+    rejected_json = bundle.dpo_contrastive_pairs[0].rejected_response.split("</think>", 1)[1].strip()
+    chosen_obj = json.loads(chosen_json)
+    rejected_obj = json.loads(rejected_json)
+
+    # Zero schema-key asymmetry between chosen and rejected DPO targets
+    assert set(chosen_obj.keys()) == set(rejected_obj.keys())
+    assert set(chosen_obj["roles"][0].keys()) == set(rejected_obj["roles"][0].keys())
+    for gatekeeper_key in ("auth_only_rationale", "ineligibility_reason", "is_verifiable_protocol"):
+        assert gatekeeper_key not in chosen_obj
+        assert gatekeeper_key not in rejected_obj
+    # Empty defaults stripped, explicit message_algebra & channel preserved, 100% Pydantic valid
+    assert chosen_obj["message_algebra"] == "basic"
+    assert chosen_obj["roles"][0]["trace"][0]["channel"] == "ch"
+    assert "listeners" not in chosen_obj["skeletons"][0]
+    assert CPSAProtocolSpecification.model_validate_json(chosen_json).protocol_name == "test_proto"
+    assert CPSAProtocolSpecification.model_validate_json(rejected_json).protocol_name == "test_proto"
+
+    # Deduplicated schema mode shrinks from ~42KB to <20KB (>50% reduction) via $defs.CPSATerm
+    raw_schema_len = len(json.dumps(CPSAProtocolSpecification.model_json_schema(), indent=2))
+    schema_prompt = build_json_sft_system_prompt("schema")
+    assert '"$ref": "#/$defs/CPSATerm"' in schema_prompt
+    assert len(schema_prompt) < 20000
+    assert len(schema_prompt) < int(0.55 * raw_schema_len)
+
+
+def test_herald_hygiene_and_herald_invariant_body_sha256():
+    # Clean model-chosen heralds are preserved untouched
+    assert _clean_herald_comment("TLS 1.3 Ephemeral Handshake", "RFC 8446", "tls13") == "TLS 1.3 Ephemeral Handshake"
+    # Dirty Stage-3 / Snowball repair logs are replaced with clean protocol titles
+    cleaned = _clean_herald_comment(
+        "Snowball repair. Changes: (1) Removed unconstrained data variable.",
+        rfc_title="3GPP TS 33.259 Key Establishment",
+        protocol_name="ts33259",
+    )
+    assert cleaned == "3GPP TS 33.259 Key Establishment Protocol Verification Suite"
+    assert "Snowball" not in cleaned
+
+    # SCM herald cleaner preserves (algebra diffie-hellman) while scrubbing repair text
+    dirty_scm = '(herald "Repair: fixed roletran inputs" (algebra diffie-hellman))\n(defprotocol p diffie-hellman)\n'
+    clean_scm = _clean_scm_herald_repair_logs(dirty_scm, rfc_title="RFC 9528 EDHOC", protocol_name="edhoc")
+    assert '(algebra diffie-hellman)' in clean_scm
+    assert "Repair:" not in clean_scm
+
+    # Herald-invariant SHA-256 matches regardless of herald string, but changes if algebra or body changes
+    scm_a = '(herald "Model A Title" (algebra diffie-hellman))\n(defprotocol p diffie-hellman (defrole r (vars (x rndx)) (trace (send (exp (gen) x)))))\n'
+    scm_b = '(herald "Completely Different Title" (algebra diffie-hellman))\n(defprotocol p diffie-hellman (defrole r (vars (x rndx)) (trace (send (exp (gen) x)))))\n'
+    scm_c = '(herald "Model A Title")\n(defprotocol p diffie-hellman (defrole r (vars (x rndx)) (trace (send (exp (gen) x)))))\n'
+    assert compute_spec_body_sha256(scm_a, "scm") == compute_spec_body_sha256(scm_b, "scm")
+    assert compute_spec_body_sha256(scm_a, "scm") != compute_spec_body_sha256(scm_c, "scm")
+
+    json_a = json.dumps({"protocol_name": "p", "herald_comment": "Title A", "message_algebra": "basic", "roles": []})
+    json_b = json.dumps({"protocol_name": "p", "herald_comment": "Title B", "message_algebra": "basic", "roles": []})
+    json_c = json.dumps({"protocol_name": "p", "herald_comment": "Title A", "message_algebra": "diffie-hellman", "roles": []})
+    assert compute_spec_body_sha256(json_a, "json") == compute_spec_body_sha256(json_b, "json")
+    assert compute_spec_body_sha256(json_a, "json") != compute_spec_body_sha256(json_c, "json")
+
+
+def test_dspy_module_thread_safe_and_json_hindsight_sanitizer():
+    orig_scm_doc = CPSAHindsightReasoningSignature.__doc__
+    orig_json_doc = CPSAHindsightJsonReasoningSignature.__doc__
+    _ = CPSAHindsightThinkModule(target_format="scm")
+    _ = CPSAHindsightThinkModule(target_format="json")
+    assert CPSAHindsightReasoningSignature.__doc__ == orig_scm_doc
+    assert CPSAHindsightJsonReasoningSignature.__doc__ == orig_json_doc
+
+    assert list(SynthesizedJsonReasoningSteps.model_fields.keys())[0] == "full_thinking_monologue"
+
+    leaked = "In the provided JSON IR, matching the target CPSAProtocolSpecification JSON, we inspect the target JSON."
+    cleaned = _sanitize_hindsight_leakage(leaked)
+    assert "provided JSON" not in cleaned
+    assert "target CPSAProtocolSpecification" not in cleaned
+    assert "target JSON" not in cleaned
+
+    rfc_style_slice = (
+        "Document-ID: 3GPP-33.203\n"
+        "Verbatim-Companion: 3gpp__verbatim.txt\n"
+        "Debloated-Companion: 3gpp__debloated.txt\n"
+        "Verbatim-SHA256: 0123456789abcdef\n"
+        "Source-Sections: N.2\n"
+        "Distiller-Model: nous/anthropic/claude-haiku-5.5\n"
+        "========================================================================\n"
+        "# RFC-Style Specification: IMS SIP Digest\n"
+    )
+    cleaned_slice = _clean_spec_slice(rfc_style_slice)
+    assert "Verbatim-SHA256" not in cleaned_slice
+    assert "Verbatim-Companion" not in cleaned_slice
+    assert cleaned_slice.startswith("# RFC-Style Specification:")
 
 
 def test_think_visualizer_surfaces_both_scm_and_json_artifacts(tmp_path: Path):

@@ -486,6 +486,7 @@ class ThinkVisualizerServer:
                 "total": int(payload.get("total", 0) or 0),
                 "mode": payload.get("mode"),
                 "model": payload.get("model"),
+                "target_format": payload.get("target_format"),
             }
             if payload.get("bundle_dir"):
                 self.add_target_dir(Path(payload["bundle_dir"]))
