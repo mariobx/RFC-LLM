@@ -37,21 +37,24 @@ TIER_SORT_ORDER: Dict[str, int] = {
 }
 
 
-def _make_item_id(protocol_dir: Path, stem: str) -> str:
-    """Generates a stable, URL-safe identifier for a protocol directory + stem."""
-    digest = hashlib.sha1(f"{protocol_dir.resolve()}::{stem}".encode("utf-8")).hexdigest()[:8]
+def _make_item_id(protocol_dir: Path, stem: str, target_format: str = "scm") -> str:
+    """Generates a stable, URL-safe identifier for a protocol directory + stem (+ format when json)."""
+    key = f"{protocol_dir.resolve()}::{stem}" if target_format == "scm" else f"{protocol_dir.resolve()}::{stem}::{target_format}"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", protocol_dir.name).strip("_")[:48] or "proto"
     return f"{safe_name}__{digest}"
 
 
 def _classify_file_kind(rel_path: str) -> str:
     lower = rel_path.lower()
-    if lower.endswith("_think.json"):
+    if lower.endswith("_think.json") or lower.endswith("_think_json.json"):
         return "think"
     if lower.endswith("_train.txt"):
         return "train"
     if lower.endswith("_sft.jsonl"):
         return "sft_jsonl"
+    if lower.endswith("_spec.json"):
+        return "spec_json"
     if lower.endswith("_trajectory.json"):
         return "trajectory"
     if lower.endswith(".scm"):
@@ -103,10 +106,13 @@ def _security_verdict_from_findings(findings: Optional[Dict[str, Any]]) -> str:
 
 def scan_think_items(target_dirs: List[Path]) -> List[Dict[str, Any]]:
     """Scans one or more roots (bundle directory, run directory, or single protocol folder)
-    and returns compact summaries for all discovered protocols (prioritizing `*_think.json`,
-    also surfacing pending `*_trajectory.json` items for live synthesis visibility).
+    and returns compact summaries for all discovered protocols (prioritizing `*_think.json`
+    and `*_think_json.json`, also surfacing pending `*_trajectory.json` items for live visibility).
     """
-    discovered_dirs: Dict[Path, Dict[str, Optional[Path]]] = {}
+    discovered_dirs: Dict[Path, Dict[str, Any]] = {}
+
+    def _entry_for(proto_dir: Path) -> Dict[str, Any]:
+        return discovered_dirs.setdefault(proto_dir.resolve(), {"thinks": [], "traj": None})
 
     for raw_root in target_dirs:
         root = Path(raw_root).resolve()
@@ -114,118 +120,137 @@ def scan_think_items(target_dirs: List[Path]) -> List[Dict[str, Any]]:
             continue
 
         if root.is_file():
-            if root.name.endswith("_think.json"):
-                entry = discovered_dirs.setdefault(root.parent, {"think": None, "traj": None})
-                entry["think"] = root
+            if root.name.endswith("_think.json") or root.name.endswith("_think_json.json"):
+                entry = _entry_for(root.parent)
+                if root not in entry["thinks"]:
+                    entry["thinks"].append(root)
             elif root.name.endswith("_trajectory.json"):
-                entry = discovered_dirs.setdefault(root.parent, {"think": None, "traj": None})
-                entry["traj"] = root
+                _entry_for(root.parent)["traj"] = root
             continue
 
-        for think_path in sorted(root.rglob("*_think.json")):
-            if think_path.is_file():
-                entry = discovered_dirs.setdefault(think_path.parent.resolve(), {"think": None, "traj": None})
-                if entry["think"] is None:
-                    entry["think"] = think_path.resolve()
+        for pattern in ("*_think.json", "*_think_json.json"):
+            for think_path in sorted(root.rglob(pattern)):
+                if think_path.is_file():
+                    resolved_tp = think_path.resolve()
+                    entry = _entry_for(resolved_tp.parent)
+                    if resolved_tp not in entry["thinks"]:
+                        entry["thinks"].append(resolved_tp)
 
         for traj_path in sorted(root.rglob("*_trajectory.json")):
             if traj_path.is_file():
-                entry = discovered_dirs.setdefault(traj_path.parent.resolve(), {"think": None, "traj": None})
+                resolved_tr = traj_path.resolve()
+                entry = _entry_for(resolved_tr.parent)
                 if entry["traj"] is None:
-                    entry["traj"] = traj_path.resolve()
+                    entry["traj"] = resolved_tr
 
     items: List[Dict[str, Any]] = []
     for proto_dir, pair in discovered_dirs.items():
-        think_path = pair.get("think")
-        traj_path = pair.get("traj")
+        think_paths: List[Path] = list(pair.get("thinks") or [])
+        traj_path: Optional[Path] = pair.get("traj")
 
-        # Also check sibling trajectory/think by stem if one wasn't found via glob
-        if think_path and not traj_path:
-            stem = re.sub(r"_think$", "", think_path.stem)
-            cand_traj = proto_dir / f"{stem}_trajectory.json"
-            if cand_traj.exists():
-                traj_path = cand_traj
-        elif traj_path and not think_path:
-            stem = re.sub(r"_trajectory$", "", traj_path.stem)
-            cand_think = proto_dir / f"{stem}_think.json"
-            if cand_think.exists():
-                think_path = cand_think
+        # Pending trajectory with no synthesized think artifact yet
+        candidates: List[Optional[Path]] = think_paths if think_paths else [None]
 
-        think_data: Dict[str, Any] = {}
-        if think_path and think_path.exists():
-            try:
-                think_data = json.loads(think_path.read_text(encoding="utf-8", errors="ignore"))
-            except Exception:
-                think_data = {}
+        for think_path in candidates:
+            cur_traj = traj_path
+            if think_path and not cur_traj:
+                stem_guess = re.sub(r"_think(?:_json)?$", "", think_path.stem)
+                cand_traj = proto_dir / f"{stem_guess}_trajectory.json"
+                if cand_traj.exists():
+                    cur_traj = cand_traj
+            elif cur_traj and not think_path:
+                stem_guess = re.sub(r"_trajectory$", "", cur_traj.stem)
+                for cand_name in (f"{stem_guess}_think.json", f"{stem_guess}_think_json.json"):
+                    cand_think = proto_dir / cand_name
+                    if cand_think.exists():
+                        think_path = cand_think
+                        break
 
-        traj_data: Dict[str, Any] = {}
-        if traj_path and traj_path.exists():
-            try:
-                traj_data = json.loads(traj_path.read_text(encoding="utf-8", errors="ignore"))
-            except Exception:
-                traj_data = {}
+            think_data: Dict[str, Any] = {}
+            if think_path and think_path.exists():
+                try:
+                    think_data = json.loads(think_path.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
+                    think_data = {}
 
-        if think_path:
-            stem = re.sub(r"_think$", "", think_path.stem)
-        elif traj_path:
-            stem = re.sub(r"_trajectory$", "", traj_path.stem)
-        else:
-            stem = proto_dir.name
+            traj_data: Dict[str, Any] = {}
+            if cur_traj and cur_traj.exists():
+                try:
+                    traj_data = json.loads(cur_traj.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
+                    traj_data = {}
 
-        rfc_meta = traj_data.get("rfc_metadata", {})
-        qa = traj_data.get("quality_assessment", {})
-        shapes_block = traj_data.get("stage6_cpsa4_solver", {}).get("shapes_analysis_from_shapes_txt", {})
+            if think_path:
+                stem = re.sub(r"_think(?:_json)?$", "", think_path.stem)
+            elif cur_traj:
+                stem = re.sub(r"_trajectory$", "", cur_traj.stem)
+            else:
+                stem = proto_dir.name
 
-        rfc_id = think_data.get("rfc_id") or rfc_meta.get("rfc_id") or proto_dir.name
-        rfc_title = think_data.get("rfc_title") or rfc_meta.get("rfc_title") or stem
-        protocol_name = think_data.get("protocol_name") or rfc_meta.get("protocol_name") or stem
-        algebra = think_data.get("algebra") or rfc_meta.get("algebra") or "basic"
-        quality_tier = str(think_data.get("quality_tier") or qa.get("quality_tier") or "UNKNOWN").upper()
-        synthesis_mode = think_data.get("synthesis_mode") or ("pending" if not think_data else "unknown")
+            target_format = str(
+                think_data.get("target_format")
+                or ("json" if (think_path and think_path.name.endswith("_think_json.json")) else "scm")
+            ).lower()
 
-        thinking_block = think_data.get("thinking_block") or ""
-        dpo_pairs = think_data.get("dpo_contrastive_pairs") or []
+            rfc_meta = traj_data.get("rfc_metadata", {})
+            qa = traj_data.get("quality_assessment", {})
+            shapes_block = traj_data.get("stage6_cpsa4_solver", {}).get("shapes_analysis_from_shapes_txt", {})
 
-        scm_candidate = proto_dir / f"{stem}.scm"
-        if not scm_candidate.exists():
-            scm_candidate = next(iter(sorted(proto_dir.glob("*.scm"))), None)
-        shapes_xhtml = next(iter(sorted(proto_dir.glob("*_shapes.xhtml"))), None)
+            rfc_id = think_data.get("rfc_id") or rfc_meta.get("rfc_id") or proto_dir.name
+            rfc_title = think_data.get("rfc_title") or rfc_meta.get("rfc_title") or stem
+            protocol_name = think_data.get("protocol_name") or rfc_meta.get("protocol_name") or stem
+            algebra = think_data.get("algebra") or rfc_meta.get("algebra") or "basic"
+            quality_tier = str(think_data.get("quality_tier") or qa.get("quality_tier") or "UNKNOWN").upper()
+            synthesis_mode = think_data.get("synthesis_mode") or ("pending" if not think_data else "unknown")
 
-        sec_findings = _extract_security_findings(traj_data)
+            thinking_block = think_data.get("thinking_block") or ""
+            dpo_pairs = think_data.get("dpo_contrastive_pairs") or []
 
-        items.append({
-            "item_id": _make_item_id(proto_dir, stem),
-            "folder_name": proto_dir.name,
-            "bundle_name": proto_dir.parent.name,
-            "stem": stem,
-            "protocol_dir": str(proto_dir),
-            "think_path": str(think_path) if think_path else None,
-            "trajectory_path": str(traj_path) if traj_path else None,
-            "scm_path": str(scm_candidate) if (scm_candidate and scm_candidate.exists()) else None,
-            "shapes_xhtml_path": str(shapes_xhtml) if shapes_xhtml else None,
-            "rfc_id": rfc_id,
-            "rfc_title": rfc_title,
-            "protocol_name": protocol_name,
-            "algebra": algebra,
-            "quality_tier": quality_tier,
-            "synthesis_mode": synthesis_mode,
-            "synthesis_model": think_data.get("synthesis_model") or "",
-            "has_think": bool(think_data),
-            "dpo_pairs_count": len(dpo_pairs),
-            "shapes_count": int(shapes_block.get("total_realized_shapes", 0) or 0),
-            "has_scm": bool(scm_candidate and scm_candidate.exists()),
-            "has_shapes_xhtml": bool(shapes_xhtml),
-            "security_verdict": _security_verdict_from_findings(sec_findings),
-            "think_char_count": len(thinking_block),
-            "timestamp_utc": think_data.get("timestamp_utc") or traj_data.get("timestamp_utc") or "",
-        })
+            scm_candidate = proto_dir / f"{stem}.scm"
+            if not scm_candidate.exists():
+                scm_candidate = next(iter(sorted(proto_dir.glob("*.scm"))), None)
+            spec_json_candidate = proto_dir / (think_data.get("target_json_file") or f"{stem}_spec.json")
+            shapes_xhtml = next(iter(sorted(proto_dir.glob("*_shapes.xhtml"))), None)
 
-    # Sort: items with <think> first, then quality tier, then folder name, then model/bundle
+            sec_findings = _extract_security_findings(traj_data)
+
+            items.append({
+                "item_id": _make_item_id(proto_dir, stem, target_format=target_format),
+                "folder_name": proto_dir.name,
+                "bundle_name": proto_dir.parent.name,
+                "stem": stem,
+                "target_format": target_format,
+                "json_system_prompt_mode": think_data.get("json_system_prompt_mode"),
+                "protocol_dir": str(proto_dir),
+                "think_path": str(think_path) if think_path else None,
+                "trajectory_path": str(cur_traj) if cur_traj else None,
+                "scm_path": str(scm_candidate) if (scm_candidate and scm_candidate.exists()) else None,
+                "target_json_path": str(spec_json_candidate) if spec_json_candidate.exists() else None,
+                "shapes_xhtml_path": str(shapes_xhtml) if shapes_xhtml else None,
+                "rfc_id": rfc_id,
+                "rfc_title": rfc_title,
+                "protocol_name": protocol_name,
+                "algebra": algebra,
+                "quality_tier": quality_tier,
+                "synthesis_mode": synthesis_mode,
+                "synthesis_model": think_data.get("synthesis_model") or "",
+                "has_think": bool(think_data),
+                "dpo_pairs_count": len(dpo_pairs),
+                "shapes_count": int(shapes_block.get("total_realized_shapes", 0) or 0),
+                "has_scm": bool(scm_candidate and scm_candidate.exists()),
+                "has_shapes_xhtml": bool(shapes_xhtml),
+                "security_verdict": _security_verdict_from_findings(sec_findings),
+                "think_char_count": len(thinking_block),
+                "timestamp_utc": think_data.get("timestamp_utc") or traj_data.get("timestamp_utc") or "",
+            })
+
+    # Sort: items with <think> first, then quality tier, then folder name, then format/model/bundle
     items.sort(
         key=lambda x: (
             0 if x["has_think"] else 1,
             TIER_SORT_ORDER.get(x["quality_tier"], 9),
             x["folder_name"].lower(),
+            x.get("target_format", "scm"),
             (x["synthesis_model"] or x["bundle_name"]).lower(),
         )
     )
@@ -311,13 +336,15 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
 
     sft_msgs = think_data.get("sft_messages") or []
     stem = summary.get("stem", "")
-    train_txt_path = proto_dir / f"{stem}_train.txt"
+    target_format = str(think_data.get("target_format") or summary.get("target_format") or "scm").lower()
+    is_inplace_json_file = bool(think_path and think_path.name.endswith("_think_json.json"))
+    train_txt_path = proto_dir / (f"{stem}_json_train.txt" if is_inplace_json_file else f"{stem}_train.txt")
     training_file_text = (
         train_txt_path.read_text(encoding="utf-8", errors="ignore")
         if train_txt_path.exists()
         else (_render_chatml_training_text(sft_msgs) if sft_msgs else "")
     )
-    sft_jsonl_path = proto_dir / f"{stem}_sft.jsonl"
+    sft_jsonl_path = proto_dir / (f"{stem}_json_sft.jsonl" if is_inplace_json_file else f"{stem}_sft.jsonl")
     sft_jsonl_line = (
         sft_jsonl_path.read_text(encoding="utf-8", errors="ignore").strip()
         if sft_jsonl_path.exists()
@@ -327,6 +354,7 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
                 "rfc_id": summary.get("rfc_id") or "",
                 "protocol_name": summary.get("protocol_name") or "",
                 "algebra": summary.get("algebra") or "basic",
+                "target_format": target_format,
                 "quality_tier": summary.get("quality_tier") or "",
                 "synthesis_mode": summary.get("synthesis_mode") or "",
                 "synthesis_model": think_data.get("synthesis_model") or "",
@@ -337,6 +365,22 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
         )
     )
     assistant_target_text = sft_msgs[2].get("content", "") if len(sft_msgs) >= 3 else ""
+
+    target_json_filename = think_data.get("target_json_file") or f"{stem}_spec.json"
+    target_json_path = Path(summary["target_json_path"]) if summary.get("target_json_path") else (proto_dir / target_json_filename)
+    target_json_code = ""
+    if target_json_path and target_json_path.exists():
+        target_json_code = target_json_path.read_text(encoding="utf-8", errors="ignore").strip()
+    elif target_format == "json" and "</think>" in assistant_target_text:
+        target_json_code = assistant_target_text.split("</think>", 1)[1].strip()
+    elif traj_data:
+        fallback_ast = (
+            traj_data.get("final_verified_output", {}).get("final_ast")
+            or traj_data.get("stage2_initial_extraction", {}).get("initial_ast")
+        )
+        if isinstance(fallback_ast, dict) and fallback_ast:
+            target_json_code = json.dumps(fallback_ast, indent=2, ensure_ascii=False)
+
     raw_think_json = (
         think_path.read_text(encoding="utf-8", errors="ignore")
         if (think_path and think_path.exists())
@@ -345,6 +389,8 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         **summary,
+        "target_format": target_format,
+        "json_system_prompt_mode": think_data.get("json_system_prompt_mode"),
         "run_id": think_data.get("run_id") or traj_data.get("run_id") or "",
         "participating_principals": rfc_meta.get("participating_principals") or [],
         "selected_sections": rfc_meta.get("selected_sections") or [],
@@ -358,6 +404,8 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
         "raw_think_json": raw_think_json,
         "scm_filename": scm_filename,
         "scm_code": scm_code,
+        "target_json_filename": target_json_filename,
+        "target_json_code": target_json_code,
         "shapes_xhtml_url": (
             f"/api/think/artifact?path={quote(str(shapes_xhtml_path.resolve()), safe='')}"
             if shapes_xhtml_path

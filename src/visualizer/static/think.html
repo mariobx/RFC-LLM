@@ -1024,6 +1024,13 @@
         return html;
       }
 
+      function highlightJson(code) {
+        return escapeHtml(String(code || ''))
+          .replace(/("(?:\\.|[^"\\])*")(\s*:)/g, '<span class="scm-kw">$1</span>$2')
+          .replace(/(:\s*)("(?:\\.|[^"\\])*")/g, '$1<span class="scm-str">$2</span>')
+          .replace(/\b(true|false|null)\b/g, '<span class="scm-sort">$1</span>');
+      }
+
       function highlightScheme(code) {
         const lines = String(code || '').split('\n');
         const kwRegex = /\b(herald|defprotocol|defrole|defskeleton|defstrandmax|defstrand|deflistener|vars|trace|send|recv|load|stor|non-orig|uniq-orig|uniq-gen|inputs|outputs|precedes|comment|algebra|basic|diffie-hellman|cat|enc|hash|pubk|privk|invk|ltk|exp|gen|mul|one)\b/g;
@@ -1115,11 +1122,13 @@
             : '';
 
           const modelTag = modelShortLabel(item.synthesis_model);
+          const isJsonTarget = item.target_format === 'json';
+          const displayExt = isJsonTarget ? '_spec.json' : '.scm';
           btn.innerHTML =
             '<div class="file-item-top">' +
               '<div class="file-item-name">' +
                 '<span class="dot ' + dotCls + '"></span>' +
-                '<span class="trunc" title="' + escapeHtml(item.folder_name) + '">' + escapeHtml(item.stem || item.folder_name) + '.scm</span>' +
+                '<span class="trunc" title="' + escapeHtml(item.folder_name) + '">' + escapeHtml(item.stem || item.folder_name) + displayExt + '</span>' +
               '</div>' +
               '<span class="mini-tag">' + escapeHtml(item.quality_tier) + '</span>' +
             '</div>' +
@@ -1127,6 +1136,7 @@
               escapeHtml(item.rfc_id) + ' · ' + escapeHtml(item.rfc_title) +
             '</div>' +
             '<div class="file-item-meta">' +
+              (isJsonTarget ? '<span class="mini-tag">JSON IR</span>' : '') +
               '<span class="mini-tag">' + escapeHtml(modelTag || modeShortLabel(item.synthesis_mode)) + '</span>' +
               '<span class="mini-tag">' + escapeHtml(item.algebra === 'diffie-hellman' ? 'dh' : item.algebra) + '</span>' +
               (item.dpo_pairs_count ? '<span class="mini-tag">DPO:' + item.dpo_pairs_count + '</span>' : '') +
@@ -1175,9 +1185,14 @@
 
         const thinkChars = (d.thinking_block || '').length;
         const estTokens = Math.round(thinkChars / 4);
+        const isJsonTarget = d.target_format === 'json';
+        const targetFilename = isJsonTarget
+          ? (d.target_json_filename || (d.stem + '_spec.json'))
+          : (d.scm_filename || (d.stem + '.scm'));
         const badges = [
           '<span class="badge strong"><span class="dot ' + tierDotClass(d.quality_tier) + '"></span>' + escapeHtml(d.quality_tier) + '</span>',
-          '<span class="badge">' + escapeHtml(d.scm_filename || (d.stem + '.scm')) + '</span>',
+          '<span class="badge">' + (isJsonTarget ? 'JSON IR' : '.scm') + '</span>',
+          '<span class="badge">' + escapeHtml(targetFilename) + '</span>',
           '<span class="badge">' + escapeHtml(d.algebra || 'basic') + '</span>',
           '<span class="badge">' + escapeHtml(d.synthesis_model || d.synthesis_mode || 'pending') + '</span>',
         ];
@@ -1192,8 +1207,14 @@
         }
         els.protoBadges.innerHTML = badges.join('');
 
+        const primaryTabBtn = els.companionTabs.querySelector('[data-tab="scm"]');
+        if (primaryTabBtn) {
+          primaryTabBtn.textContent = isJsonTarget ? 'JSON IR' : '.scm Code';
+        }
+        const primaryTargetCode = isJsonTarget ? (d.target_json_code || '') : (d.scm_code || '');
         els.btnCopyThink.style.display = d.thinking_block ? 'inline-flex' : 'none';
-        els.btnCopyScm.style.display = d.scm_code ? 'inline-flex' : 'none';
+        els.btnCopyScm.textContent = isJsonTarget ? 'Copy JSON' : 'Copy .scm';
+        els.btnCopyScm.style.display = primaryTargetCode ? 'inline-flex' : 'none';
         els.segDpoCount.textContent = String((d.dpo_contrastive_pairs || []).length);
         els.dirFileCount.textContent = d.directory_files ? '(' + d.directory_files.length + ')' : '';
 
@@ -1394,6 +1415,17 @@
         if (!d) return;
 
         if (state.companionTab === 'scm') {
+          if (d.target_format === 'json') {
+            if (!d.target_json_code) {
+              els.companionBody.innerHTML = '<div class="empty-state"><h3>No JSON IR specification</h3></div>';
+              return;
+            }
+            els.companionBody.innerHTML =
+              '<div class="companion-scroll" style="padding:0;background:var(--bg-code);">' +
+                '<pre class="code-pre nowrap">' + highlightJson(d.target_json_code) + '</pre>' +
+              '</div>';
+            return;
+          }
           if (!d.scm_code) {
             els.companionBody.innerHTML = '<div class="empty-state"><h3>No .scm file</h3></div>';
             return;
@@ -1638,7 +1670,9 @@
         const items = [];
         let idx = 0;
         for (const [protoKey, entries] of groups.entries()) {
-          const thinkEntry = entries.find((e) => e.file.name.endsWith('_think.json'));
+          const thinkEntry =
+            entries.find((e) => e.file.name.endsWith('_think_json.json'))
+            || entries.find((e) => e.file.name.endsWith('_think.json'));
           const trajEntry = entries.find((e) => e.file.name.endsWith('_trajectory.json'));
           if (!thinkEntry && !trajEntry) continue;
 
@@ -1655,6 +1689,12 @@
           const scmCode = scmEntry
             ? await scmEntry.file.text()
             : ((trajData.final_verified_output && trajData.final_verified_output.final_scm_with_header) || '');
+          const specJsonEntry = entries.find((e) => e.file.name.endsWith('_spec.json'));
+          const targetFormat = (thinkData.target_format || (thinkEntry && thinkEntry.file.name.endsWith('_think_json.json') ? 'json' : 'scm')).toLowerCase();
+          let targetJsonCode = specJsonEntry ? await specJsonEntry.file.text() : '';
+          if (!targetJsonCode && trajData.final_verified_output && trajData.final_verified_output.final_ast) {
+            targetJsonCode = JSON.stringify(trajData.final_verified_output.final_ast, null, 2);
+          }
           const shapesXhtmlEntry = entries.find((e) => e.file.name.endsWith('_shapes.xhtml'));
           const fullXhtmlEntry = entries.find((e) => e.file.name.endsWith('.xhtml') && !e.file.name.endsWith('_shapes.xhtml'));
           const sliceEntry = entries.find((e) => e.file.name === 'verbatim_slice.txt');
@@ -1672,7 +1712,7 @@
 
           const folderName = protoKey.split('/').pop() || rootName;
           const stem = thinkEntry
-            ? thinkEntry.file.name.replace(/_think\.json$/, '')
+            ? thinkEntry.file.name.replace(/_think(?:_json)?\.json$/, '')
             : trajEntry.file.name.replace(/_trajectory\.json$/, '');
           const itemId = 'local_' + (++idx);
           const rfcMeta = trajData.rfc_metadata || {};
@@ -1682,7 +1722,8 @@
             const subRel = e.rel.startsWith(protoKey + '/') ? e.rel.slice(protoKey.length + 1) : e.file.name;
             let kind = 'other';
             const lo = subRel.toLowerCase();
-            if (lo.endsWith('_think.json')) kind = 'think';
+            if (lo.endsWith('_think.json') || lo.endsWith('_think_json.json')) kind = 'think';
+            else if (lo.endsWith('_spec.json')) kind = 'spec_json';
             else if (lo.endsWith('_trajectory.json')) kind = 'trajectory';
             else if (lo.endsWith('.scm')) kind = 'scm';
             else if (lo.endsWith('_shapes.xhtml')) kind = 'shapes_xhtml';
@@ -1695,6 +1736,8 @@
             item_id: itemId,
             folder_name: folderName,
             stem,
+            target_format: targetFormat,
+            json_system_prompt_mode: thinkData.json_system_prompt_mode || null,
             protocol_dir: protoKey,
             rfc_id: thinkData.rfc_id || rfcMeta.rfc_id || folderName,
             rfc_title: thinkData.rfc_title || rfcMeta.rfc_title || stem,
@@ -1730,6 +1773,8 @@
             raw_think_json: localRawThinkJson,
             scm_filename: scmEntry ? scmEntry.file.name : (stem + '.scm'),
             scm_code: scmCode,
+            target_json_filename: specJsonEntry ? specJsonEntry.file.name : (stem + '_spec.json'),
+            target_json_code: targetJsonCode,
             shapes_xhtml_url: shapesUrl,
             full_xhtml_url: fullUrl,
             verbatim_slice: rfcMeta.verbatim_rfc_slice || (sliceEntry ? await sliceEntry.file.text() : ''),
@@ -1793,7 +1838,12 @@
         if (state.selectedDetail) copyText(state.selectedDetail.thinking_block, '<think> block');
       });
       els.btnCopyScm.addEventListener('click', () => {
-        if (state.selectedDetail) copyText(state.selectedDetail.scm_code, '.scm code');
+        if (!state.selectedDetail) return;
+        if (state.selectedDetail.target_format === 'json') {
+          copyText(state.selectedDetail.target_json_code, 'JSON IR');
+        } else {
+          copyText(state.selectedDetail.scm_code, '.scm code');
+        }
       });
       els.btnToggleCompanion.addEventListener('click', () => {
         if (state.thinkView === 'train') {

@@ -126,6 +126,11 @@ class SystemEnvironmentConfig(BaseSettings):
         from src.prompt_loader import PROMPT_THINK_SYNTHESIZER, resolve_prompt_model
         return resolve_prompt_model(PROMPT_THINK_SYNTHESIZER)
 
+    @property
+    def DEFAULT_THINK_JSON_MODEL(self) -> str:
+        from src.prompt_loader import PROMPT_THINK_SYNTHESIZER_JSON, resolve_prompt_model
+        return resolve_prompt_model(PROMPT_THINK_SYNTHESIZER_JSON)
+
     def get_llm_kwargs(
         self,
         model_name: str,

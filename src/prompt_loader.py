@@ -37,6 +37,7 @@ PROMPT_RAG_QUERY_FORMULATION = "05_rag_query_formulation.md"
 PROMPT_COMPILER_REPAIR = "06_compiler_repair.md"
 PROMPT_THINK_SYNTHESIZER = "07_think_token_synthesizer.md"
 PROMPT_RFC_STYLE_DISTILLER = "08_rfc_style_distiller.md"
+PROMPT_THINK_SYNTHESIZER_JSON = "09_think_token_synthesizer_json.md"
 
 GLOBAL_FALLBACK_MODEL = "gemini/gemini-3.5-flash-lite"
 
@@ -49,6 +50,7 @@ _FALLBACK_METADATA: Dict[str, Dict[str, Any]] = {
     PROMPT_RAG_QUERY_FORMULATION: {"model": "strata/unsloth-iq4_xs", "timeout": 900, "max_tokens": 16384, "temperature": None},
     PROMPT_COMPILER_REPAIR: {"model": "strata/unsloth-iq4_xs", "timeout": 3600, "max_tokens": 65536, "temperature": None},
     PROMPT_THINK_SYNTHESIZER: {"model": "strata/unsloth-iq4_xs", "timeout": 3600, "max_tokens": 65536, "temperature": 0.2},
+    PROMPT_THINK_SYNTHESIZER_JSON: {"model": "strata/unsloth-iq4_xs", "timeout": 3600, "max_tokens": 65536, "temperature": 0.2},
     PROMPT_BOOK_SPLITTER: {"model": "strata/unsloth-iq4_xs", "timeout": 600, "max_tokens": 8192, "temperature": 0.0},
     PROMPT_RFC_STYLE_DISTILLER: {"model": "strata/unsloth-iq4_xs", "timeout": 900, "max_tokens": 16384, "temperature": 0.0},
 }
@@ -94,6 +96,14 @@ _FALLBACK_PROMPTS: Dict[str, str] = {
         "Never mention that you were provided the final AST or .scm output in advance; write strictly from a "
         "forward-looking, first-principles deduction perspective, incorporating compiler self-correction and "
         "backtracking steps where applicable."
+    ),
+    PROMPT_THINK_SYNTHESIZER_JSON: (
+        "You are a formal methods expert in MITRE CPSA 4.4.9 synthesizing a first-person reasoning monologue "
+        "(<think>...</think>) that derives a formally verified CPSAProtocolSpecification JSON IR object from "
+        "verbatim IETF RFC prose.\n"
+        "Reason natively in RFC-LLM JSON-IR fields and prefix term arrays (never raw Lisp .scm S-expressions) "
+        "and never mention that you were provided the target JSON in advance; write strictly from a "
+        "forward-looking, first-principles deduction perspective."
     ),
     PROMPT_BOOK_SPLITTER: (
         "You are a standards-document index analyst. Identify distinct cryptographic protocol sections in a "

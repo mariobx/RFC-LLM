@@ -103,7 +103,28 @@ def main() -> None:
         help=(
             "Provider-agnostic model identifier (e.g. 'nous/anthropic/claude-haiku-5.5', "
             "'nous/deepseek/deepseek-v4.1-flash-1017', 'strata/unsloth-iq4_xs', 'ollama/qwq:32b'). "
-            "Defaults to `model:` in prompts/07_think_token_synthesizer.md."
+            "Defaults to `model:` in prompts/07_think_token_synthesizer.md (or 09_think_token_synthesizer_json.md "
+            "when --target-format json is set)."
+        ),
+    )
+    parser.add_argument(
+        "--target-format",
+        choices=["scm", "json"],
+        default="scm",
+        help=(
+            "Target completion format for <think> synthesis and SFT/DPO datasets: "
+            "'scm' (default, raw MITRE CPSA Scheme .scm) or 'json' (RFC-LLM CPSAProtocolSpecification "
+            "Pydantic JSON IR using final_ast / rejected_ast)."
+        ),
+    )
+    parser.add_argument(
+        "--json-system-prompt",
+        choices=["schema", "compact", "stage2"],
+        default="schema",
+        help=(
+            "System prompt style for --target-format json SFT/DPO rows: 'schema' (default, embeds full "
+            "CPSAProtocolSpecification JSON schema), 'compact' (~250-token field summary), or 'stage2' "
+            "(full 03_protocol_extraction.md prompt + JSON schema)."
         ),
     )
     parser.add_argument(
@@ -249,7 +270,12 @@ def main() -> None:
         bundle_dir = resolve_output_bundle_dir(args.bundle_dir, args.output_name)
     except ValueError as exc:
         parser.error(str(exc))
-    active_model = args.model or SYSTEM_CONFIG.DEFAULT_THINK_MODEL
+    default_model = (
+        SYSTEM_CONFIG.DEFAULT_THINK_JSON_MODEL
+        if args.target_format == "json"
+        else SYSTEM_CONFIG.DEFAULT_THINK_MODEL
+    )
+    active_model = args.model or default_model
     effective_workers = args.workers if args.workers is not None else (1 if args.mode == "deterministic" else 4)
 
     print(f"\n{'=' * 70}")
@@ -258,6 +284,7 @@ def main() -> None:
     print(f"- Target(s)   : {', '.join(str(t) for t in targets)}")
     if bundle_dir:
         print(f"- Bundle Dir  : {bundle_dir}")
+    print(f"- Target Fmt  : {args.target_format}" + (f" (system_prompt={args.json_system_prompt})" if args.target_format == "json" else ""))
     print(f"- Mode        : {args.mode}")
     if args.mode != "deterministic":
         print(f"- Model       : {active_model}")
@@ -292,6 +319,8 @@ def main() -> None:
         on_event=think_server.publish_event if think_server else None,
         workers=effective_workers,
         max_rounds=max(1, int(args.max_rounds)),
+        target_format=args.target_format,
+        json_system_prompt_mode=args.json_system_prompt,
     )
     elapsed = time.monotonic() - t0
     cost_summary = get_think_cost_summary()

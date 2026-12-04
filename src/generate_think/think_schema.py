@@ -1,6 +1,6 @@
 """Pydantic Schemas for Phase 3 Hindsight Reasoning (<think>) Synthesis and SFT/DPO Curation."""
 
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, Field
 
 
@@ -79,11 +79,11 @@ class DPOContrastivePair(BaseModel):
     )
     chosen_response: str = Field(
         ...,
-        description="Verified completion containing <think>...</think> followed by the final verified .scm code",
+        description="Verified completion containing <think>...</think> followed by the final verified target (.scm or CPSAProtocolSpecification JSON)",
     )
     rejected_response: str = Field(
         ...,
-        description="Compiler-rejected .scm specification from this failed attempt",
+        description="Compiler-rejected specification (.scm or rejected_ast JSON) from this failed attempt",
     )
 
 
@@ -107,7 +107,19 @@ class ThinkArtifactBundle(BaseModel):
         description="Provider/model identifier used to synthesize thinking tokens",
     )
     source_trajectory_file: str = Field(..., description="Filename of the source <protocol>_trajectory.json")
+    target_format: Literal["scm", "json"] = Field(
+        default="scm",
+        description="Target output format for <think> synthesis and SFT/DPO completions ('scm' or 'json' Pydantic IR)",
+    )
     target_scm_file: str = Field(..., description="Filename of the target <protocol>.scm")
+    target_json_file: Optional[str] = Field(
+        default=None,
+        description="Optional filename of the materialized target <protocol>_spec.json when target_format == 'json'",
+    )
+    json_system_prompt_mode: Optional[Literal["schema", "compact", "stage2"]] = Field(
+        default=None,
+        description="System prompt mode used when target_format == 'json' ('schema', 'compact', or 'stage2')",
+    )
     reasoning_steps: SynthesizedReasoningSteps = Field(
         ...,
         description="Structured 5-step reasoning breakdown and full monologue",
@@ -118,7 +130,7 @@ class ThinkArtifactBundle(BaseModel):
     )
     sft_messages: List[Dict[str, str]] = Field(
         ...,
-        description="Ready-to-train 3-turn chat messages ([system, user, assistant]) where assistant combines <think> + .scm",
+        description="Ready-to-train 3-turn chat messages ([system, user, assistant]) where assistant combines <think> + target (.scm or JSON IR)",
     )
     dpo_contrastive_pairs: List[DPOContrastivePair] = Field(
         default_factory=list,
