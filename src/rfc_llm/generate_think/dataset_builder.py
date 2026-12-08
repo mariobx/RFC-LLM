@@ -260,7 +260,7 @@ def _build_sft_and_dpo_records(
 
 def _resolve_index_trajectory_path(raw_path: str, index_dir: Path) -> Optional[Path]:
     """Resolves a trajectory path from `metadata_index.json`, falling back to local
-    relative remapping when runs were copied from another machine (e.g. `/home/mariobx/...`).
+    relative remapping when runs were copied from another machine (e.g. `/home/user/...`).
     """
     if not raw_path:
         return None

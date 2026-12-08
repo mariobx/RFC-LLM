@@ -201,7 +201,7 @@ def test_deterministic_reasoning_compiler_and_hindsight_sanitizer():
     traj = _sample_trajectory_dict()
     traj["final_verified_output"]["final_ast"]["herald_comment"] = None
     traj["stage5_preflight_gate"]["repair_attempts"][0]["parsed_diagnostic"] = (
-        "/home/mariobx/RFC-LLM/output/run_1/rfc9999/test_proto.scm:10:57: Received term cannot be fully destructured"
+        "/home/user/RFC-LLM/output/run_1/rfc9999/test_proto.scm:10:57: Received term cannot be fully destructured"
     )
     steps = compile_deterministic_reasoning_steps(traj)
     assert isinstance(steps, SynthesizedReasoningSteps)
@@ -210,7 +210,7 @@ def test_deterministic_reasoning_compiler_and_hindsight_sanitizer():
     assert "`n` (sort `text`)" in steps.step2_principals_and_variables
     assert "(send ch (enc n k))" in steps.step3_message_flow_and_terms
     assert "Wait—let me check pre-flight role executability" in steps.step4_compiler_backtracking_and_invariants
-    assert "/home/mariobx" not in steps.full_thinking_monologue
+    assert "/home/user" not in steps.full_thinking_monologue
     assert "Received term cannot be fully destructured" in steps.step4_compiler_backtracking_and_invariants
 
     leaked = "<think>Looking at the provided AST and in the given final_scm, we use basic.</think>"
@@ -299,14 +299,14 @@ def test_stale_remote_metadata_index_paths_are_remapped_and_updated(tmp_path: Pa
     traj_path = rfc_dir / "test_proto_trajectory.json"
     traj_path.write_text(json.dumps(_sample_trajectory_dict(), indent=2), encoding="utf-8")
 
-    # Simulate pulled run from remote box with stale /home/mariobx/... absolute paths
-    remote_traj = "/home/mariobx/RFC-LLM/output/run_2026-11-18_11-43-55/rfc9999/test_proto_trajectory.json"
+    # Simulate pulled run from remote box with stale /home/user/... absolute paths
+    remote_traj = "/home/user/RFC-LLM/output/run_2026-11-18_11-43-55/rfc9999/test_proto_trajectory.json"
     index_path = run_dir / "metadata_index.json"
     index_path.write_text(
         json.dumps(
             {
                 "schema_version": "1.0.0",
-                "run_directory": "/home/mariobx/RFC-LLM/output/run_2026-11-18_11-43-55",
+                "run_directory": "/home/user/RFC-LLM/output/run_2026-11-18_11-43-55",
                 "metadata_json_files": [remote_traj],
                 "runs": [
                     {
@@ -445,7 +445,8 @@ def test_multi_run_deduplication_and_self_contained_bundle_export(tmp_path: Path
     assert not (proto_b / "test_proto_think.json").exists()
 
     # Check top-level MANIFEST.csv, sft_train.jsonl, and dpo_pairs.jsonl
-    manifest_rows = list(csv.DictReader((bundle_dir / "MANIFEST.csv").open(encoding="utf-8")))
+    with (bundle_dir / "MANIFEST.csv").open(encoding="utf-8") as manifest_fh:
+        manifest_rows = list(csv.DictReader(manifest_fh))
     assert len(manifest_rows) == 1
     assert manifest_rows[0]["quality_tier"] == "GOLD"
     assert manifest_rows[0]["scm_file"] == "test_proto.scm"

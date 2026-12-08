@@ -1,0 +1,265 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Verify, Test, and Build Distributions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Verify version matches git tag
+        run: |
+          uv run --no-project --python 3.12 python - <<'PY'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          with Path("pyproject.toml").open("rb") as f:
+              pyproject_version = tomllib.load(f)["project"]["version"]
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+          if not ref_name:
+              sys.exit("ERROR: GITHUB_REF_NAME is empty; cannot verify release tag alignment.")
+
+          tag_version = ref_name.removeprefix("v")
+          if tag_version != pyproject_version:
+              sys.exit(
+                  f"ERROR: Version mismatch! Git tag '{ref_name}' (normalized '{tag_version}') "
+                  f"does not match pyproject.toml [project].version '{pyproject_version}'."
+              )
+
+          print(f"Version alignment verified: tag '{ref_name}' matches pyproject.toml '{pyproject_version}'.")
+          PY
+
+      - name: Install package and dev dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Run full test suite
+        run: |
+          unset RFC_LLM_MODEL
+          .venv/bin/pytest tests/
+
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist
+          uv build
+
+      - name: Audit built wheel and sdist
+        run: |
+          uv run --no-project --python 3.12 python - <<'PY'
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          dist_dir = Path("dist")
+          wheels = sorted(dist_dir.glob("*.whl"))
+          sdists = sorted(dist_dir.glob("*.tar.gz"))
+
+          if len(wheels) != 1:
+              sys.exit(f"ERROR: Expected exactly 1 .whl in dist/, found {len(wheels)}: {wheels}")
+          if len(sdists) != 1:
+              sys.exit(f"ERROR: Expected exactly 1 .tar.gz in dist/, found {len(sdists)}: {sdists}")
+
+          wheel_path = wheels[0]
+          sdist_path = sdists[0]
+          print(f"Auditing wheel: {wheel_path.name}")
+          print(f"Auditing sdist: {sdist_path.name}")
+
+          expected_wheel_assets = [
+              "rfc_llm/_bundled_data/prompts/00_book_protocol_splitter.md",
+              "rfc_llm/_bundled_data/prompts/01_applicability_gate.md",
+              "rfc_llm/_bundled_data/prompts/02_section_router.md",
+              "rfc_llm/_bundled_data/prompts/03_protocol_extraction.md",
+              "rfc_llm/_bundled_data/prompts/04_schema_self_correction.md",
+              "rfc_llm/_bundled_data/prompts/05_rag_query_formulation.md",
+              "rfc_llm/_bundled_data/prompts/06_compiler_repair.md",
+              "rfc_llm/_bundled_data/prompts/07_think_token_synthesizer.md",
+              "rfc_llm/_bundled_data/prompts/08_rfc_style_distiller.md",
+              "rfc_llm/_bundled_data/prompts/09_think_token_synthesizer_json.md",
+              "rfc_llm/_bundled_data/cpsa_kb/kb_index.json",
+              "rfc_llm/visualizer/static/index.html",
+          ]
+
+          forbidden_dirs = {"scripts", "logs", "output"}
+          forbidden_path_tokens = ("/home/mario", "fordham", "shragher")
+          forbidden_content_bytes = (b"/home/mario", b"fordham", b"shragher")
+
+          violations = []
+
+          def check_member_path(archive_label: str, member_name: str) -> None:
+              norm = member_name.replace("\\", "/")
+              parts = PurePosixPath(norm).parts
+              lower = norm.lower()
+
+              for part in parts:
+                  if part == ".env" or (part.startswith(".env.") and part != ".env.example"):
+                      violations.append(f"[{archive_label}] forbidden .env file: {member_name}")
+                  if part in forbidden_dirs:
+                      violations.append(f"[{archive_label}] forbidden directory '{part}/': {member_name}")
+                  if part.startswith("input_"):
+                      violations.append(f"[{archive_label}] forbidden 'input_' path: {member_name}")
+
+              for token in forbidden_path_tokens:
+                  if token in lower:
+                      violations.append(f"[{archive_label}] forbidden token '{token}' in path: {member_name}")
+
+          def check_member_bytes(archive_label: str, member_name: str, data: bytes) -> None:
+              lower_data = data.lower()
+              for token in forbidden_content_bytes:
+                  if token in lower_data:
+                      violations.append(
+                          f"[{archive_label}] forbidden content '{token.decode()}' in {member_name}"
+                      )
+
+          with zipfile.ZipFile(wheel_path, "r") as zf:
+              wheel_infos = {info.filename: info for info in zf.infolist()}
+              for asset in expected_wheel_assets:
+                  if asset not in wheel_infos:
+                      violations.append(f"[wheel] missing required asset: {asset}")
+                  elif wheel_infos[asset].file_size == 0:
+                      violations.append(f"[wheel] required asset is empty: {asset}")
+              for info in zf.infolist():
+                  check_member_path("wheel", info.filename)
+                  if not info.is_dir():
+                      check_member_bytes("wheel", info.filename, zf.read(info.filename))
+
+          with tarfile.open(sdist_path, "r:gz") as tf:
+              for member in tf.getmembers():
+                  check_member_path("sdist", member.name)
+                  if member.isfile():
+                      extracted = tf.extractfile(member)
+                      if extracted is not None:
+                          check_member_bytes("sdist", member.name, extracted.read())
+
+          if violations:
+              print("Distribution audit FAILED:", file=sys.stderr)
+              for violation in violations:
+                  print(f"  - {violation}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"Distribution audit passed: {len(wheel_infos)} wheel entries verified, "
+              "all required assets present, 0 privacy/leak violations."
+          )
+          PY
+
+      - name: Smoke-test built wheel in isolated environment
+        run: |
+          set -euo pipefail
+          set -- dist/*.whl
+          test "$#" -eq 1
+          WHEEL_PATH="$(realpath "$1")"
+
+          rm -rf /tmp/wheel-smoke-venv
+          uv venv --python 3.12 /tmp/wheel-smoke-venv
+          uv pip install --python /tmp/wheel-smoke-venv/bin/python "$WHEEL_PATH"
+
+          cd /tmp
+          unset RFC_LLM_MODEL
+          export PATH="/tmp/wheel-smoke-venv/bin:$PATH"
+
+          test "$(command -v rfc-llm)" = "/tmp/wheel-smoke-venv/bin/rfc-llm"
+
+          rfc-llm --help
+          rfc-llm cpsa --help
+          rfc-llm think --help
+          rfc-llm split --help
+          rfc-llm view --help
+
+          /tmp/wheel-smoke-venv/bin/python - <<'PY'
+          from pathlib import Path
+          import rfc_llm
+          from rfc_llm.prompt_loader import ALL_PROMPT_FILES, load_prompt
+          from rfc_llm.system_config import SYSTEM_CONFIG
+
+          pkg_dir = Path(rfc_llm.__file__).resolve().parent
+          assert "site-packages" in pkg_dir.parts, f"Expected wheel install in site-packages, got {pkg_dir}"
+
+          prompts_dir = SYSTEM_CONFIG.PROMPTS_DIR.resolve()
+          expected_prompts_dir = (pkg_dir / "_bundled_data" / "prompts").resolve()
+          assert prompts_dir == expected_prompts_dir, (
+              f"Expected PROMPTS_DIR={expected_prompts_dir}, got {prompts_dir}"
+          )
+          assert prompts_dir.is_dir(), f"Bundled prompts directory missing: {prompts_dir}"
+
+          assert len(ALL_PROMPT_FILES) == 10, f"Expected 10 prompt files, got {len(ALL_PROMPT_FILES)}"
+          for fname in ALL_PROMPT_FILES:
+              fpath = prompts_dir / fname
+              assert fpath.is_file(), f"Missing bundled prompt file: {fpath}"
+              raw = fpath.read_text(encoding="utf-8").lstrip("\ufeff").strip()
+              loaded = load_prompt(fname)
+              assert loaded and loaded.strip(), f"Empty prompt loaded for {fname}"
+              assert loaded == raw, f"load_prompt({fname!r}) fell back instead of reading bundled file"
+              assert not loaded.lstrip().startswith("---"), f"Unexpected YAML frontmatter in {fname}"
+
+          kb_dir = SYSTEM_CONFIG.CPSA_KB_DIR.resolve()
+          expected_kb_dir = (pkg_dir / "_bundled_data" / "cpsa_kb").resolve()
+          assert kb_dir == expected_kb_dir, f"Expected CPSA_KB_DIR={expected_kb_dir}, got {kb_dir}"
+          kb_index = kb_dir / "kb_index.json"
+          assert kb_index.is_file() and kb_index.stat().st_size > 0, (
+              f"Missing or empty bundled kb_index.json: {kb_index}"
+          )
+
+          assert SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR == Path("/tmp/output"), (
+              f"Expected DEFAULT_OUTPUT_DIR=/tmp/output, got {SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR}"
+          )
+          assert "site-packages" not in SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR.parts, (
+              f"DEFAULT_OUTPUT_DIR must never point into site-packages: {SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR}"
+          )
+
+          print("Isolated wheel smoke test passed!")
+          PY
+
+      - name: Upload release distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rfc-llm
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          print-hash: true

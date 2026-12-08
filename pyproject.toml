@@ -9,31 +9,79 @@ description = "Automated cryptographic protocol formalization into MITRE CPSA 4.
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [{ name = "Mario Marku" }]
+keywords = [
+    "rfc",
+    "cpsa",
+    "formal-verification",
+    "cryptography",
+    "protocol-analysis",
+    "llm",
+    "mitre",
+    "security",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Security",
+    "Topic :: Security :: Cryptography",
+]
 dependencies = [
-    "litellm>=1.106.4",
-    "pydantic>=2.14.1",
-    "pydantic-settings>=2.15.0",
-    "python-dotenv>=1.2.4",
-    "json-repair>=0.63.4",
-    "dspy>=3.4.1",
+    "litellm>=1.65.8",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "python-dotenv>=1.0.0",
+    "json-repair>=0.30.0",
+    "dspy>=3.0.0",
     "typer>=0.15.0",
-    "aiohttp>=3.14.3",
-    "numpy>=2.5.4",
+    "aiohttp>=3.10.0",
     "flashrank>=0.2.10",
-    "pymupdf>=2.0.0",
-    "backoff>=2.2.1",
+    "pymupdf>=1.24.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=9.1.1",
+    "pytest>=8.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/mariobx/RFC-LLM"
+Repository = "https://github.com/mariobx/RFC-LLM"
+Issues = "https://github.com/mariobx/RFC-LLM/issues"
 
 [project.scripts]
 rfc-llm = "rfc_llm.cli.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rfc_llm"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"prompts" = "rfc_llm/_bundled_data/prompts"
+"refrences/cpsa_kb" = "rfc_llm/_bundled_data/cpsa_kb"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/rfc_llm",
+    "prompts",
+    "refrences/cpsa_kb",
+    "tests",
+    "docs",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "requirements.txt",
+    ".env.example",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

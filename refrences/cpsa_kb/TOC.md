@@ -3,9 +3,9 @@
 # Flip `rebuild_toc: true` whenever you add or edit .md or .scm files in refrences/cpsa_kb/.
 # On the next run, the loader will automatically rebuild TOC.md + kb_index.json and reset `rebuild_toc: false`.
 rebuild_toc: false
-last_built: "2026-11-02T18:25:27Z"
-total_sections: 449
-total_scm_examples: 151
+last_built: "2026-12-08T17:46:45Z"
+total_sections: 447
+total_scm_examples: 149
 ---
 
 # MITRE CPSA 4.4.9 Knowledge Base — Master Table of Contents
@@ -432,8 +432,6 @@ total_scm_examples: 151
 - `04_examples_catalog/02_scm_examples_H_to_SDLS#rule-node.scm` — rule-node.scm
 - `04_examples_catalog/02_scm_examples_H_to_SDLS#rule-order.scm` — rule-order.scm
 - `04_examples_catalog/02_scm_examples_H_to_SDLS#rules.scm` — rules.scm
-- `04_examples_catalog/02_scm_examples_H_to_SDLS#scep-tls-dh-broken.scm` — scep-tls-dh-broken.scm
-- `04_examples_catalog/02_scm_examples_H_to_SDLS#scep-tls-dh-fixed.scm` — scep-tls-dh-fixed.scm
 - `04_examples_catalog/02_scm_examples_H_to_SDLS#sdls-auth-enc-full-payload.scm` — sdls-auth-enc-full-payload.scm
 - `04_examples_catalog/02_scm_examples_H_to_SDLS#sdls-auth-enc-logic.scm` — sdls-auth-enc-logic.scm
 - `04_examples_catalog/02_scm_examples_H_to_SDLS#sdls-auth-full-payload.scm` — sdls-auth-full-payload.scm
@@ -500,9 +498,9 @@ total_scm_examples: 151
 - `04_examples_catalog/04_scm_examples_hackage_4_4_9#devlocn.scm` — devlocn.scm
 
 ## 4. Indexed `.scm` Protocol Examples by Feature (`03_examples_scm/`)
-- **Diffie-Hellman (`diffie-hellman`, `rndx`, `uniq-gen`, `exp`) [8 files]**: dh_group_sig.scm, dh_group_sig_auth_failure.scm, dhstatic-state.scm, scep-tls-dh-broken.scm, scep-tls-dh-fixed.scm, sts.scm, sts_non_role.scm, sts_weakened_reflect.scm
+- **Diffie-Hellman (`diffie-hellman`, `rndx`, `uniq-gen`, `exp`) [6 files]**: dh_group_sig.scm, dh_group_sig_auth_failure.scm, dhstatic-state.scm, sts.scm, sts_non_role.scm, sts_weakened_reflect.scm
 - **Roletran Procedural Inputs/Outputs (`inputs`, `outputs`, `chan`) [4 files]**: auth-enc.scm, auth-hash.scm, cert_lang.scm, commitment.scm
 - **Channels (`chan`, `auth`, `conf`) [21 files]**: atomic-open-closed.scm, auth-enc.scm, auth-hash.scm, cert_lang.scm, chan-envelope.scm, chan-mesg.scm, chan-perrig-song.scm, chan-unilateral.scm, chan-yahalom-role-decl.scm, chan-yahalom.scm, dev-subatomic-open-closed.scm, dh_group_sig.scm, dh_group_sig_auth_failure.scm, locn_envelope.scm, open-closed-multiloc.scm, open-closed-tag.scm, open-closed.scm, subatomic-open-closed-test-genrule.scm, subatomic-open-closed.scm, sync_locn_envelope.scm, sync_locn_envelope_no_auth.scm
 - **Stateful Memory Locations (`locn`, `load`, `stor`, `gen-st`) [12 files]**: atomic-open-closed.scm, dev-subatomic-open-closed.scm, devlocn.scm, dhstatic-state.scm, locn_envelope.scm, open-closed-multiloc.scm, open-closed-tag.scm, open-closed.scm, subatomic-open-closed-test-genrule.scm, subatomic-open-closed.scm, sync_locn_envelope.scm, sync_locn_envelope_no_auth.scm
-- **Security Goals (`defgoal`) [9 files]**: doorsep2invk.scm, facts.scm, goals.scm, goalsvar.scm, lemmas.scm, scep-tls-dh-broken.scm, scep-tls-dh-fixed.scm, sdls-auth-logic.scm, unilateral.scm
+- **Security Goals (`defgoal`) [7 files]**: doorsep2invk.scm, facts.scm, goals.scm, goalsvar.scm, lemmas.scm, sdls-auth-logic.scm, unilateral.scm
 - **Axiom Rules & Lemmas (`defrule`, `defgenrule`, `deflemma`) [32 files]**: atomic-open-closed.scm, attest.scm, cert_lang.scm, chan-envelope.scm, comp_test.scm, dev-subatomic-open-closed.scm, doorsep.scm, envelope.scm, factvar.scm, fluffy_draft03_gske.scm, lemmas.scm, locn_envelope.scm, neq_test.scm, ns-rebinding.scm, open-closed-multiloc.scm, open-closed-tag.scm, open-closed.scm, ordered.scm, orderedvar.scm, prottrans.scm, role_uniq.scm, rule-node.scm, rule-order.scm, rules.scm, subatomic-open-closed-test-genrule.scm, subatomic-open-closed.scm, sync_locn_envelope.scm, sync_locn_envelope_no_auth.scm, tickle-unique.scm, trust-anchor.scm, ugen-at.scm, uniq-at.scm

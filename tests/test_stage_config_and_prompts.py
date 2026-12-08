@@ -2,15 +2,21 @@
 
 import ast
 import json
+import os
 import re
-import tomllib
 from pathlib import Path
 from typing import List
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib  # type: ignore[no-redef]
 
 import pytest
 from pydantic import BaseModel, Field
 
 import rfc_llm.prompt_loader as prompt_loader
+import rfc_llm.rag_retriever_client as rag_retriever_client
 import rfc_llm.system_config as system_config_module
 from rfc_llm.prompt_loader import (
     ALL_PROMPT_FILES,
@@ -35,6 +41,7 @@ from rfc_llm.system_config import (
     SYSTEM_CONFIG,
     StageLLMConfig,
     SystemEnvironmentConfig,
+    resolve_runtime_paths,
 )
 
 REPO_ROOT = SYSTEM_CONFIG.PROJECT_ROOT
@@ -643,7 +650,7 @@ def test_get_llm_kwargs_temperature_json_mode_and_provider_routing(monkeypatch: 
 
 
 def test_pyproject_toml_packaging_and_pytest_config():
-    """pyproject.toml uses hatchling, declares rfc-llm entrypoint, sets pythonpath=['src'], and omits PyYAML."""
+    """pyproject.toml declares PyPI metadata, wheel bundled data, strict sdist whitelist, and clean deps."""
     pyproject_path = REPO_ROOT / "pyproject.toml"
     assert pyproject_path.is_file()
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
@@ -653,25 +660,60 @@ def test_pyproject_toml_packaging_and_pytest_config():
     assert build_sys["build-backend"] == "hatchling.build"
     assert any(req.lower().startswith("hatchling") for req in build_sys["requires"])
 
+    # PyPI project metadata: authors (no email), keywords, classifiers, urls
+    project = data["project"]
+    assert project["name"] == "rfc-llm"
+    assert project["version"] == "0.2.0"
+    assert project["requires-python"] == ">=3.10"
+    assert project["authors"] == [{"name": "Mario Marku"}]
+    assert all("email" not in author for author in project["authors"])
+
+    urls = project["urls"]
+    assert urls["Homepage"] == "https://github.com/mariobx/RFC-LLM"
+    assert urls["Repository"] == "https://github.com/mariobx/RFC-LLM"
+    assert urls["Issues"].startswith("https://github.com/mariobx/RFC-LLM")
+
+    classifiers = set(project["classifiers"])
+    assert "License :: OSI Approved :: MIT License" in classifiers
+    assert "Environment :: Console" in classifiers
+    assert "Topic :: Security" in classifiers
+    assert "Topic :: Scientific/Engineering" in classifiers
+    for py_ver in ("3.10", "3.11", "3.12", "3.13", "3.14"):
+        assert f"Programming Language :: Python :: {py_ver}" in classifiers
+    assert {"rfc", "cpsa", "formal-verification", "security"}.issubset(set(project["keywords"]))
+
     # Unified CLI console script entrypoint
-    assert data["project"]["scripts"]["rfc-llm"] == "rfc_llm.cli.app:main"
+    assert project["scripts"]["rfc-llm"] == "rfc_llm.cli.app:main"
+
+    # Wheel force-include bundles prompts and CPSA KB inside site-packages
+    wheel_force_include = data["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert wheel_force_include["prompts"] == "rfc_llm/_bundled_data/prompts"
+    assert wheel_force_include["refrences/cpsa_kb"] == "rfc_llm/_bundled_data/cpsa_kb"
+
+    # Strict sdist whitelist excludes untracked local directories and secrets
+    sdist_only = set(data["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"])
+    assert {"src/rfc_llm", "prompts", "refrences/cpsa_kb", "pyproject.toml", "README.md", "LICENSE"}.issubset(
+        sdist_only
+    )
+    for forbidden in ("scripts", "logs", "output", ".env"):
+        assert forbidden not in sdist_only
 
     # Pytest configuration migrated into pyproject.toml
     pytest_opts = data["tool"]["pytest"]["ini_options"]
     assert pytest_opts["pythonpath"] == ["src"]
 
-    # Dependencies: no PyYAML anywhere, typer present
-    all_deps: List[str] = list(data["project"].get("dependencies", []))
-    for group_deps in data["project"].get("optional-dependencies", {}).values():
+    # Dependencies: no PyYAML, numpy, or backoff anywhere; typer present
+    all_deps: List[str] = list(project.get("dependencies", []))
+    for group_deps in project.get("optional-dependencies", {}).values():
         all_deps.extend(group_deps)
     dep_names = [re.split(r"[<>=!~;\[\s]", dep.strip())[0].lower() for dep in all_deps]
-    assert "pyyaml" not in dep_names
-    assert "yaml" not in dep_names
+    for forbidden_dep in ("pyyaml", "yaml", "numpy", "backoff"):
+        assert forbidden_dep not in dep_names
     assert "typer" in dep_names
 
 
-def test_requirements_txt_omits_pyyaml_and_includes_typer():
-    """requirements.txt excludes PyYAML and includes typer."""
+def test_requirements_txt_omits_unused_deps_and_includes_typer():
+    """requirements.txt excludes PyYAML, numpy, and backoff, and includes typer."""
     req_path = REPO_ROOT / "requirements.txt"
     assert req_path.is_file()
 
@@ -682,9 +724,106 @@ def test_requirements_txt_omits_pyyaml_and_includes_typer():
             continue
         pkg_names.append(re.split(r"[<>=!~;\[\s]", line)[0].lower())
 
-    assert "pyyaml" not in pkg_names
-    assert "yaml" not in pkg_names
+    for forbidden_dep in ("pyyaml", "yaml", "numpy", "backoff"):
+        assert forbidden_dep not in pkg_names
     assert "typer" in pkg_names
+
+
+def test_resolve_runtime_paths_source_checkout_and_site_packages_modes(tmp_path: Path):
+    """resolve_runtime_paths handles source checkouts, bundled wheel installs, and local cwd overrides."""
+    assert "resolve_runtime_paths" in system_config_module.__all__
+    assert rag_retriever_client.CPSA_KB_DIR == SYSTEM_CONFIG.CPSA_KB_DIR
+
+    # 1. Source checkout mode stays anchored at repository root regardless of cwd
+    repo_dir = tmp_path / "source_repo"
+    src_pkg = repo_dir / "src" / "rfc_llm"
+    src_pkg.mkdir(parents=True)
+    (repo_dir / "pyproject.toml").write_text("[project]\nname = 'rfc-llm'\n", encoding="utf-8")
+    (repo_dir / "prompts").mkdir()
+    other_cwd = tmp_path / "unrelated_cwd"
+    other_cwd.mkdir()
+
+    src_paths = resolve_runtime_paths(src_pkg, cwd=other_cwd)
+    assert src_paths["project_root"] == repo_dir.resolve()
+    assert src_paths["prompts_dir"] == (repo_dir / "prompts").resolve()
+    assert src_paths["cpsa_kb_dir"] == (repo_dir / "refrences" / "cpsa_kb").resolve()
+    assert src_paths["default_output_dir"] == (repo_dir / "output").resolve()
+    assert src_paths["logs_dir"] == (repo_dir / "logs").resolve()
+    assert src_paths["env_path"] == (repo_dir / ".env").resolve()
+
+    # Verify live checkout matches SystemEnvironmentConfig defaults exactly
+    live_paths = resolve_runtime_paths(Path(system_config_module.__file__).resolve().parent)
+    assert live_paths["project_root"] == SYSTEM_CONFIG.PROJECT_ROOT
+    assert live_paths["prompts_dir"] == SYSTEM_CONFIG.PROMPTS_DIR
+    assert live_paths["cpsa_kb_dir"] == SYSTEM_CONFIG.CPSA_KB_DIR
+    assert live_paths["default_output_dir"] == SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR
+    assert live_paths["logs_dir"] == SystemEnvironmentConfig.model_fields["LOGS_DIR"].default
+
+    # 2. Simulated site-packages wheel install without local overrides -> uses _bundled_data + cwd outputs
+    site_pkg = tmp_path / "venv" / "lib" / "python3.12" / "site-packages" / "rfc_llm"
+    bundled_prompts = site_pkg / "_bundled_data" / "prompts"
+    bundled_kb = site_pkg / "_bundled_data" / "cpsa_kb"
+    bundled_prompts.mkdir(parents=True)
+    bundled_kb.mkdir(parents=True)
+
+    user_cwd = tmp_path / "user_workspace"
+    user_cwd.mkdir()
+
+    wheel_paths = resolve_runtime_paths(site_pkg, cwd=user_cwd)
+    assert wheel_paths["project_root"] == user_cwd.resolve()
+    assert wheel_paths["prompts_dir"] == bundled_prompts.resolve()
+    assert wheel_paths["cpsa_kb_dir"] == bundled_kb.resolve()
+    assert wheel_paths["default_output_dir"] == (user_cwd / "output").resolve()
+    assert wheel_paths["logs_dir"] == (user_cwd / "logs").resolve()
+    assert wheel_paths["env_path"] == (user_cwd / ".env").resolve()
+    assert "site-packages" not in str(wheel_paths["default_output_dir"])
+    assert "site-packages" not in str(wheel_paths["logs_dir"])
+
+    # 3. Simulated site-packages wheel install WITH local cwd/prompts & cwd/refrences/cpsa_kb overrides
+    local_prompts = user_cwd / "prompts"
+    local_kb = user_cwd / "refrences" / "cpsa_kb"
+    local_prompts.mkdir(parents=True)
+    local_kb.mkdir(parents=True)
+
+    override_paths = resolve_runtime_paths(site_pkg, cwd=user_cwd)
+    assert override_paths["project_root"] == user_cwd.resolve()
+    assert override_paths["prompts_dir"] == local_prompts.resolve()
+    assert override_paths["cpsa_kb_dir"] == local_kb.resolve()
+    assert override_paths["default_output_dir"] == (user_cwd / "output").resolve()
+    assert override_paths["logs_dir"] == (user_cwd / "logs").resolve()
+
+
+def test_cpsa_kb_read_only_directory_safety(tmp_path: Path):
+    """CPSAKnowledgeBase never writes when rebuild_toc=false + kb_index.json exist, and degrades gracefully if read-only."""
+    kb_dir = tmp_path / "ro_kb"
+    core_dir = kb_dir / "01_core_rules"
+    core_dir.mkdir(parents=True)
+    (core_dir / "01_rules.md").write_text(
+        "# Rules\n\n## Basics\nCPSA 4.4.9 basic rule for non-orig and uniq-orig terms.\n",
+        encoding="utf-8",
+    )
+
+    # First build writes TOC.md (rebuild_toc: false) and kb_index.json
+    rag_retriever_client.build_cpsa_kb_index(kb_dir)
+    assert (kb_dir / "TOC.md").is_file()
+    assert (kb_dir / "kb_index.json").is_file()
+
+    # Make directory and index files read-only (simulating root-owned site-packages)
+    os.chmod(kb_dir / "TOC.md", 0o444)
+    os.chmod(kb_dir / "kb_index.json", 0o444)
+    os.chmod(kb_dir, 0o555)
+    try:
+        # Normal load: pure read-only, succeeds with cached index
+        kb = rag_retriever_client.CPSAKnowledgeBase(kb_dir)
+        assert len(kb.sections) == 1
+
+        # Explicit rebuild on read-only directory: logs warning instead of raising PermissionError
+        rebuilt = rag_retriever_client.build_cpsa_kb_index(kb_dir)
+        assert rebuilt["total_sections"] == 1
+    finally:
+        os.chmod(kb_dir, 0o755)
+        os.chmod(kb_dir / "TOC.md", 0o644)
+        os.chmod(kb_dir / "kb_index.json", 0o644)
 
 
 def test_legacy_shims_pytest_ini_hooks_and_notebook_context_removed():
