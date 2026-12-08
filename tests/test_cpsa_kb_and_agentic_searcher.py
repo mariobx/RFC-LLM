@@ -76,12 +76,12 @@ def _make_sample_spec() -> CPSAProtocolSpecification:
 
 
 def test_production_cpsa_kb_completeness_and_toc_flag():
-    """Verify that the production `refrences/cpsa_kb/` corpus indexes all 151 .scm examples,
+    """Verify that the production `refrences/cpsa_kb/` corpus indexes all 149 .scm examples,
     all core rules/manuals/catalogs, and has `rebuild_toc: false` in `TOC.md`.
     """
     kb = get_cpsa_manual_retriever()
     assert kb is not None
-    assert len(kb.scm_examples) == 151
+    assert len(kb.scm_examples) == 149
     assert len(kb.sections) >= 400
     assert TOC_MD_PATH.exists()
     assert parse_toc_rebuild_flag(TOC_MD_PATH) is False

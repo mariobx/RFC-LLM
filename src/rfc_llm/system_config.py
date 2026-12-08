@@ -19,6 +19,7 @@ __all__ = [
     "StageLLMConfig",
     "SystemEnvironmentConfig",
     "SYSTEM_CONFIG",
+    "resolve_runtime_paths",
 ]
 
 # Suppress third-party LiteLLM verbosity, debug info, and deprecation warnings
@@ -32,9 +33,49 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, module=".*litellm
 warnings.filterwarnings("ignore", category=UserWarning, module=".*litellm.*")
 warnings.filterwarnings("ignore", message=".*temperature.*")
 
-# Project root sits three levels above src/rfc_llm/system_config.py
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_ENV_PATH = _PROJECT_ROOT / ".env"
+def resolve_runtime_paths(package_dir: Path, cwd: Optional[Path] = None) -> Dict[str, Path]:
+    """Resolves runtime paths for both source checkouts and installed wheel (`site-packages`) layouts.
+
+    In a source checkout (`<package_dir>/../..` has `pyproject.toml` and `prompts/`), all paths anchor
+    at the repository root. In a non-editable wheel install, writable runtime paths (`logs`, `output`,
+    `.env`, etc.) anchor at `cwd`, while read-only assets (`prompts/`, `cpsa_kb/`) resolve to local
+    `cwd` overrides when present or fall back to `<package_dir>/_bundled_data/`.
+    """
+    resolved_pkg_dir = Path(package_dir).resolve()
+    candidate_repo_root = resolved_pkg_dir.parent.parent
+    is_source_checkout = (
+        (candidate_repo_root / "pyproject.toml").is_file()
+        and (candidate_repo_root / "prompts").is_dir()
+    )
+
+    if is_source_checkout:
+        project_root = candidate_repo_root
+        prompts_dir = project_root / "prompts"
+        cpsa_kb_dir = project_root / "refrences" / "cpsa_kb"
+    else:
+        work_dir = (Path(cwd) if cwd is not None else Path.cwd()).resolve()
+        bundled_data = resolved_pkg_dir / "_bundled_data"
+        project_root = work_dir
+        local_prompts = work_dir / "prompts"
+        local_cpsa_kb = work_dir / "refrences" / "cpsa_kb"
+        prompts_dir = local_prompts if local_prompts.is_dir() else (bundled_data / "prompts")
+        cpsa_kb_dir = local_cpsa_kb if local_cpsa_kb.is_dir() else (bundled_data / "cpsa_kb")
+
+    return {
+        "project_root": project_root,
+        "prompts_dir": prompts_dir,
+        "cpsa_kb_dir": cpsa_kb_dir,
+        "logs_dir": project_root / "logs",
+        "default_output_dir": project_root / "output",
+        "rfcs_dir": project_root / "refrences" / "all_RFCs",
+        "chunks_dir": project_root / "refrences" / "legacy_rag_archive" / "chunks",
+        "env_path": project_root / ".env",
+    }
+
+
+_RUNTIME_PATHS = resolve_runtime_paths(Path(__file__).resolve().parent)
+_PROJECT_ROOT = _RUNTIME_PATHS["project_root"]
+_ENV_PATH = _RUNTIME_PATHS["env_path"]
 if _ENV_PATH.exists():
     load_dotenv(_ENV_PATH)
 
@@ -98,13 +139,13 @@ class SystemEnvironmentConfig(BaseSettings):
     """Global system file paths, external tool binaries, API credentials, and endpoints."""
 
     # Project Directories
-    PROJECT_ROOT: Path = _PROJECT_ROOT
-    PROMPTS_DIR: Path = _PROJECT_ROOT / "prompts"
-    RFCS_DIR: Path = _PROJECT_ROOT / "refrences" / "all_RFCs"
-    CPSA_KB_DIR: Path = _PROJECT_ROOT / "refrences" / "cpsa_kb"
-    CHUNKS_DIR: Path = _PROJECT_ROOT / "refrences" / "legacy_rag_archive" / "chunks"
-    LOGS_DIR: Path = _PROJECT_ROOT / "logs"
-    DEFAULT_OUTPUT_DIR: Path = _PROJECT_ROOT / "output"
+    PROJECT_ROOT: Path = _RUNTIME_PATHS["project_root"]
+    PROMPTS_DIR: Path = _RUNTIME_PATHS["prompts_dir"]
+    RFCS_DIR: Path = _RUNTIME_PATHS["rfcs_dir"]
+    CPSA_KB_DIR: Path = _RUNTIME_PATHS["cpsa_kb_dir"]
+    CHUNKS_DIR: Path = _RUNTIME_PATHS["chunks_dir"]
+    LOGS_DIR: Path = _RUNTIME_PATHS["logs_dir"]
+    DEFAULT_OUTPUT_DIR: Path = _RUNTIME_PATHS["default_output_dir"]
 
     # MITRE CPSA 4.4.9 Binary Paths
     CABAL_BIN_DIR: Path = Path.home() / ".cabal" / "bin"

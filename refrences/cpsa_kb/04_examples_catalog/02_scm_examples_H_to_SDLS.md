@@ -1,6 +1,6 @@
 # Official MITRE CPSA Examples Catalog (Part 2: hashtest-key-hash.scm to sdls-ep-challenge-authenc.scm)
 
-This catalog documents files `50` through `99` (sorted alphabetically) from `03_examples_scm/`, covering `hashtest-key-hash.scm` through `sdls-ep-challenge-authenc.scm`. Every entry is extracted strictly from the actual `.scm` source file.
+This catalog documents 48 official MITRE CPSA `.scm` example files (sorted alphabetically) from `03_examples_scm/`, covering `hashtest-key-hash.scm` through `sdls-ep-challenge-authenc.scm`. Every entry is extracted strictly from the actual `.scm` source file.
 
 ## hashtest-key-hash.scm
 
@@ -364,7 +364,7 @@ This catalog documents files `50` through `99` (sorted alphabetically) from `03_
   - **Macros**: None
   - **Lemmas (3)**: `(deflemma rule lemma1 ns (forall ((b name) (n1 text) (z0 strd)) (implies (and (strand init z0 3 (n1 n1) (b b)) (non (privk b)) (uniq n1)) (exists ((z1 strd)) (strand resp z1 2 (b b))))) (comment "Skeleton 1") (comment "Authentication goal: agreement on name b"))`; `(deflemma both lemma2 ns (forall ((b name) (n1 text) (z0 strd)) (implies (and (strand init z0 3 (n1 n1) (b b)) (non (privk b)) (uniq n1)) (exists ((z1 strd)) (and (strand resp z1 2 (b b)) (prec z1 1 z0 2))))) (comment "Prec example. Skeleton 2"))`; `(deflemma goal lemma3 ns (forall ((a b name) (n2 text) (z0 strd)) (implies (and (strand resp z0 3 (n2 n2) (a a) (b b)) (non (privk a)) (uniq n2)) (exists ((z1 strd)) (strand init z1 2 (b b))))) (comment "Skeleton 3") (comment "Failed authentication goal: agreement on name b"))`
   - **Goals (1)**: `(defgoal ns (forall ((a b name) (n2 text) (z0 strd)) (implies (and (strand resp z0 3 (n2 n2) (a a) (b b)) (non (privk a)) (uniq n2)) (exists ((z1 strd)) (strand init z1 2 (b b))))) (comment "Skeleton 4"))`
-  - **Skeletons**: None active (note: `;`-commented `defskeleton` blocks appear at the bottom of `scep-tls-dh-broken.scm`)
+  - **Skeletons**: None
   - **Keywords & Predicates Used**: `and`, `defgoal`, `deflemma`, `defprotocol`, `defrole`, `exists`, `forall`, `herald`, `implies`, `non`, `prec`, `recv`, `send`, `strand`, `trace`, `uniq`, `vars`
 - **When to Reference This Example**: Reference this example when writing `(deflemma <mode> <name> <prot> ...)` or `(defgoal <prot> ...)` formulas using the high-level `(strand <role> <strd> <height> (<var> <val>)...)`, `(non ...)`, `(uniq ...)`, and `(prec ...)` predicates.
 - **Key S-Expression Excerpt** (lines 22–61):
@@ -2149,114 +2149,6 @@ This catalog documents files `50` through `99` (sorted alphabetically) from `03_
   (defstrand door 3 (p p))
   (non-orig (invk p))
   (comment "Analyze from the doors's perspective"))
-```
-
-## scep-tls-dh-broken.scm
-
-- **File Path**: `03_examples_scm/scep-tls-dh-broken.scm`
-- **Algebra & Herald**: Algebra: `diffie-hellman` | Herald: `(herald "Fordham's GREATEST PROTOCOL GO RAMS🐏🐏🐏🐏🐏🐏🐏🐏🐏🐏 Protocol" (algebra diffie-hellman) (comment "By: Mario Marku & Luke Shragher"))` | Flags: `(algebra diffie-hellman)`
-- **Protocol & Purpose**: Protocol(s): `dh`. Models a combined TLS + SCEP (Simple Certificate Enrollment Protocol) handshake (`dh`) in the `diffie-hellman` algebra using extensive `(defmacro ...)` definitions (`PMS`, `S_write`, `W_write`, `Tok`, `SCEP-Token`, `Cert_W`, `W_KE`, `S_FMESG`, `SFIN`, `WFIN`) and a confidentiality `(defgoal dh ...)` testing whether an adversary listener `eve` (`(p "" eve 1) (p "" "x" eve (SCEP-Token S M rS))`) can learn the client's SCEP token when `rSp` is sent in the clear.
-- **Roles & Variables**:
-  - Role `client`: Vars: `(S W M CA name)`, `(rS rW rSp rWp w text)`, `(dh_eS dh_eW rndx)` | Role Assumptions: `(uniq-orig rS rSp)` | Trace (7 events): `(send rSp)` -> `(recv (cat rWp (Cert_W W CA dh_eW) (W_KE dh_eW rSp rWp W)))` -> `(send (cat (exp (gen) dh_eS) (SFIN dh_eS dh_eW rSp rWp W CA)))` -> `(recv (WFIN dh_eS dh_eW rSp rWp W CA))` -> `(send (enc (cat rS (SCEP-Token S M rS)) (S_write dh_eS dh_eW rSp rWp)))` -> `(recv (enc (cat w rW (SCEP-Token W CA w) (enc (hash "server-mutauth" rS rW (SCEP-Token W CA w)) (pubk W))) (W_write dh_eS dh_eW rSp rWp)))` -> `(send (enc (cat w (enc (hash "client-mutauth" rS rW (SCEP-Token S M rS)) (pubk S))) (S_write dh_eS dh_eW rSp rWp)))`
-  - Role `server`: Vars: `(S W M CA name)`, `(rS rW rSp rWp w text)`, `(dh_eS dh_eW rndx)` | Role Assumptions: `(uniq-orig rW rWp w)` | Trace (7 events): `(recv rSp)` -> `(send (cat rWp (Cert_W W CA dh_eW) (W_KE dh_eW rSp rWp W)))` -> `(recv (cat (exp (gen) dh_eS) (SFIN dh_eS dh_eW rSp rWp W CA)))` -> `(send (WFIN dh_eS dh_eW rSp rWp W CA))` -> `(recv (enc (cat rS (SCEP-Token S M rS)) (S_write dh_eS dh_eW rSp rWp)))` -> `(send (enc (cat w rW (SCEP-Token W CA w) (enc (hash "server-mutauth" rS rW (SCEP-Token W CA w)) (pubk W))) (W_write dh_eS dh_eW rSp rWp)))` -> `(recv (enc (cat w (enc (hash "client-mutauth" rS rW (SCEP-Token S M rS)) (pubk S))) (S_write dh_eS dh_eW rSp rWp)))`
-- **Skeletons, Goals, Rules & Macros**:
-  - **Macros (10)**: `(PMS dh_es dh_ew)`, `(S_write dh_es dh_ew rs rw)`, `(W_write dh_es dh_ew rs rw)`, `(Tok X Y data)`, `(SCEP-Token X Y data)`, `(Cert_W W CA dh_ew)`, `(W_KE dh_ew rs rw W)`, `(S_FMESG rs rw W CA dh_ew)`, `(SFIN dh_es dh_ew rs rw W CA)`, `(WFIN dh_es dh_ew rs rw W CA)`
-  - **Rules & Lemmas**: None
-  - **Goals (1)**: `(defgoal dh (forall ((S W M CA name) (rS rW rSp rWp w text) (dh_eS dh_eW rndx) (z1 eve strd)) (implies (and (p "client" z1 7) (p "client" "S" z1 S) (p "client" "W" z1 W) (p "client" "M" z1 M) (p "client" "CA" z1 CA) (p "client" "rS" z1 rS) (p "client" "rW" z1 rW) (p "client" "rSp" z1 rSp) (p "client" "rWp" z1 rWp) (p "client" "w" z1 w) (p "client" "dh_eS" z1 dh_eS) (p "client" "dh_eW" z1 dh_eW) (non (privk S)) (non (privk W)) (non (privk M)) (non (privk CA)) (p "" eve 1) (p "" "x" eve (SCEP-Token S M rS))) (false))))`
-  - **Skeletons**: None active (note: `;`-commented `defskeleton` blocks appear at the bottom of `scep-tls-dh-broken.scm`)
-  - **Keywords & Predicates Used**: `algebra`, `and`, `comment`, `defgoal`, `defmacro`, `defprotocol`, `defrole`, `false`, `forall`, `herald`, `implies`, `non`, `p`, `recv`, `send`, `trace`, `uniq-orig`, `vars`
-- **When to Reference This Example**: Reference this example when modeling complex layered protocols (like SCEP over TLS with Diffie-Hellman ephemeral key exchange `(exp (gen) (mul dh_es dh_ew))`) using modular `(defmacro ...)` definitions and low-level `(p ...)` confidentiality goals.
-- **Key S-Expression Excerpt** (lines 1–35):
-```scheme
-(herald "Fordham's GREATEST PROTOCOL GO RAMS🐏🐏🐏🐏🐏🐏🐏🐏🐏🐏 Protocol"
-  (algebra diffie-hellman)
-  (comment "By: Mario Marku & Luke Shragher"))
-
-;; ==========================================
-;; MACRO DEFINITIONS
-;; ==========================================
-(defmacro (PMS dh_es dh_ew)
-  (exp (gen) (mul dh_es dh_ew)))
-
-(defmacro (S_write dh_es dh_ew rs rw)
-  (hash (PMS dh_es dh_ew) rs rw "client-write"))
-
-(defmacro (W_write dh_es dh_ew rs rw)
-  (hash (PMS dh_es dh_ew) rs rw "server-write"))
-
-;; SCEP Tokens
-(defmacro (Tok X Y data)
-  (cat "Token" X (pubk X) Y (pubk Y) data))
-
-(defmacro (SCEP-Token X Y data)
-  (cat (Tok X Y data) (enc (hash (Tok X Y data)) (privk Y))))
-
-;; TLS Components
-(defmacro (Cert_W W CA dh_ew)
-  (cat W (pubk W) (enc (hash W (exp (gen) dh_ew)) (privk CA))))
-
-(defmacro (W_KE dh_ew rs rw W)
-  (cat (exp (gen) dh_ew)
-       (enc (hash rs rw (exp (gen) dh_ew)) (privk W))))
-
-(defmacro (S_FMESG rs rw W CA dh_ew)
-  (cat rs rw (Cert_W W CA dh_ew) (W_KE dh_ew rs rw W)))
-
-(defmacro (SFIN dh_es dh_ew rs rw W CA)
-```
-
-## scep-tls-dh-fixed.scm
-
-- **File Path**: `03_examples_scm/scep-tls-dh-fixed.scm`
-- **Algebra & Herald**: Algebra: `diffie-hellman` | Herald: `(herald "Fordham's GREATEST PROTOCOL GO RAMS🐏🐏🐏🐏🐏🐏🐏🐏🐏🐏 Protocol" (algebra diffie-hellman) (comment "By: Mario Marku & Luke Shragher"))` | Flags: `(algebra diffie-hellman)`
-- **Protocol & Purpose**: Protocol(s): `dh`. Fixed version of `scep-tls-dh-broken.scm` in the `diffie-hellman` algebra where the client encrypts its initial nonce `(send (enc rSp (pubk W)))` under the server's public key, alongside both a confidentiality `(defgoal dh ...)` and two active `(defskeleton dh ...)` declarations using `(defstrandmax client ...)` and `(defstrandmax server ...)` with `(pen-non-orig (privk S) (privk W) (privk CA))`.
-- **Roles & Variables**:
-  - Role `client`: Vars: `(S W M CA name)`, `(rS rW rSp rWp w text)`, `(dh_eS dh_eW rndx)` | Role Assumptions: `(uniq-orig rS rSp)` | Trace (7 events): `(send (enc rSp (pubk W)))` -> `(recv (cat rWp (Cert_W W CA dh_eW) (W_KE dh_eW rSp rWp W)))` -> `(send (cat (exp (gen) dh_eS) (SFIN dh_eS dh_eW rSp rWp W CA)))` -> `(recv (WFIN dh_eS dh_eW rSp rWp W CA))` -> `(send (enc (cat rS (SCEP-Token S M rS)) (S_write dh_eS dh_eW rSp rWp)))` -> `(recv (enc (cat w rW (SCEP-Token W CA w) (enc (hash "server-mutauth" rS rW (SCEP-Token W CA w)) (pubk W))) (W_write dh_eS dh_eW rSp rWp)))` -> `(send (enc (cat w (enc (hash "client-mutauth" rS rW (SCEP-Token S M rS)) (pubk S))) (S_write dh_eS dh_eW rSp rWp)))`
-  - Role `server`: Vars: `(S W M CA name)`, `(rS rW rSp rWp w text)`, `(dh_eS dh_eW rndx)` | Role Assumptions: `(uniq-orig rW rWp w)` | Trace (7 events): `(recv (enc rSp (pubk W)))` -> `(send (cat rWp (Cert_W W CA dh_eW) (W_KE dh_eW rSp rWp W)))` -> `(recv (cat (exp (gen) dh_eS) (SFIN dh_eS dh_eW rSp rWp W CA)))` -> `(send (WFIN dh_eS dh_eW rSp rWp W CA))` -> `(recv (enc (cat rS (SCEP-Token S M rS)) (S_write dh_eS dh_eW rSp rWp)))` -> `(send (enc (cat w rW (SCEP-Token W CA w) (enc (hash "server-mutauth" rS rW (SCEP-Token W CA w)) (pubk W))) (W_write dh_eS dh_eW rSp rWp)))` -> `(recv (enc (cat w (enc (hash "client-mutauth" rS rW (SCEP-Token S M rS)) (pubk S))) (S_write dh_eS dh_eW rSp rWp)))`
-- **Skeletons, Goals, Rules & Macros**:
-  - **Macros (10)**: `(PMS dh_es dh_ew)`, `(S_write dh_es dh_ew rs rw)`, `(W_write dh_es dh_ew rs rw)`, `(Tok X Y data)`, `(SCEP-Token X Y data)`, `(Cert_W W CA dh_ew)`, `(W_KE dh_ew rs rw W)`, `(S_FMESG rs rw W CA dh_ew)`, `(SFIN dh_es dh_ew rs rw W CA)`, `(WFIN dh_es dh_ew rs rw W CA)`
-  - **Rules & Lemmas**: None
-  - **Goals (1)**: `(defgoal dh (forall ((S W M CA name) (rS rW rSp rWp w text) (dh_eS dh_eW rndx) (z1 eve strd)) (implies (and (p "client" z1 7) (p "client" "S" z1 S) (p "client" "W" z1 W) (p "client" "M" z1 M) (p "client" "CA" z1 CA) (p "client" "rS" z1 rS) (p "client" "rW" z1 rW) (p "client" "rSp" z1 rSp) (p "client" "rWp" z1 rWp) (p "client" "w" z1 w) (p "client" "dh_eS" z1 dh_eS) (p "client" "dh_eW" z1 dh_eW) (non (privk S)) (non (privk W)) (non (privk M)) (non (privk CA)) (p "" eve 1) (p "" "x" eve (SCEP-Token S M rS))) (false))))`
-  - **Skeletons (2)**: Skeleton 1 (`dh`): `(vars (S W M CA name) (rS rW rSp rWp w text) (dh_eS dh_eW rndx))`, `(defstrandmax client (S S) (W W) (M M) (CA CA) (rS rS) (rW rW) (rSp rSp) (rWp rWp) (w w) (dh_eS dh_eS) (dh_eW dh_eW))`, `(pen-non-orig (privk S) (privk W) (privk CA))` | Skeleton 2 (`dh`): `(vars (S W M CA name) (rS rW rSp rWp w text) (dh_eS dh_eW rndx))`, `(defstrandmax server (S S) (W W) (M M) (CA CA) (rS rS) (rW rW) (rSp rSp) (rWp rWp) (w w) (dh_eS dh_eS) (dh_eW dh_eW))`, `(pen-non-orig (privk S) (privk W) (privk CA))`
-  - **Keywords & Predicates Used**: `algebra`, `and`, `comment`, `defgoal`, `defmacro`, `defprotocol`, `defrole`, `defskeleton`, `defstrandmax`, `false`, `forall`, `herald`, `implies`, `non`, `p`, `pen-non-orig`, `recv`, `send`, `trace`, `uniq-orig`, `vars`
-- **When to Reference This Example**: Reference this example for combining `diffie-hellman` algebra macros, a confidentiality `(defgoal ...)`, and `(defstrandmax <role> ...)` skeletons in a full TLS + application-layer protocol model.
-- **Key S-Expression Excerpt** (lines 88–122):
-```scheme
-(defgoal dh
-  (forall ((S W M CA name) (rS rW rSp rWp w text) (dh_eS dh_eW rndx) (z1 eve strd))
-    (implies
-      (and
-        ;; The Client strand runs to full completion
-        (p "client" z1 7)
-        (p "client" "S" z1 S)
-        (p "client" "W" z1 W)
-        (p "client" "M" z1 M)
-        (p "client" "CA" z1 CA)
-        (p "client" "rS" z1 rS)
-        (p "client" "rW" z1 rW)
-        (p "client" "rSp" z1 rSp)
-        (p "client" "rWp" z1 rWp)
-        (p "client" "w" z1 w)
-        (p "client" "dh_eS" z1 dh_eS)
-        (p "client" "dh_eW" z1 dh_eW)
-
-        ; We assume the longterm keys of all involved parties are not compromised
-        (non (privk S))
-        (non (privk W))
-        (non (privk M))
-        (non (privk CA))
-
-        ;The adversary listener strand "eve" attempts to intercept the SCEP Token
-        (p "" eve 1)
-        (p "" "x" eve (SCEP-Token S M rS))
-      )
-      ;If all the above is true, it implies a logical impossibility (false)
-      (false))))
-  (comment "Confidentiality goal: The adversary cannot learn the SCEP-Token S M rS")
-
-
-  ; view client pov, perfect ladder
-(defskeleton dh
 ```
 
 ## sdls-auth-enc-full-payload.scm

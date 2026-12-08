@@ -70,4 +70,4 @@ rfc-llm view output/run_YYYY-MM-DD_HH-MM-SS --host 100.64.0.12 --port 8080
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Full six stage pipeline lifecycle, agentic CPSA KB searcher, three tier snowball recovery, quality tiers, Phase 3 `<think>`, and web viewers |
 | [docs/CPSA_IR_AND_GRAMMAR.md](docs/CPSA_IR_AND_GRAMMAR.md) | MITRE CPSA 4.4.9 grammar, sorts, operators, Equation 10.1, Table 10.1 to 10.6 scoping, Pydantic AST schema, and 3-POV invariant |
 | [tests/](tests/) | Pytest unit and integration suite covering CLI stage config, ingestion, scoping, verification, trajectories, `<think>`, and visualizers |
-| [refrences/](refrences/) | Tracked MITRE CPSA 4.4.9 Knowledge Base (`cpsa_kb/` with 151 official `.scm` examples) plus local RFC corpora and paired standard slices |
+| [refrences/](refrences/) | Tracked MITRE CPSA 4.4.9 Knowledge Base (`cpsa_kb/` with 149 official `.scm` examples) plus local RFC corpora and paired standard slices |

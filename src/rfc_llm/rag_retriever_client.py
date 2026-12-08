@@ -6,7 +6,7 @@ Knowledge Base (`refrences/cpsa_kb/`) backed by:
    whether `TOC.md` and `kb_index.json` are rebuilt from disk on load (and automatically
    resets `rebuild_toc: false` after rebuilding).
 2. Concept-split Markdown sections across `01_core_rules/`, `02_manuals/`, and
-   `04_examples_catalog/` plus all 151 official MITRE `.scm` protocol files in
+   `04_examples_catalog/` plus all 149 official MITRE `.scm` protocol files in
    `03_examples_scm/`.
 3. In-memory DSL-aware BM25 + exact compiler-error phrase matching + optional in-process
    `FlashRank` ONNX cross-encoder reranking (zero external Ollama embedding dependency).
@@ -36,7 +36,7 @@ from rfc_llm.system_config import SYSTEM_CONFIG
 
 logger = get_pipeline_logger("rag_retriever")
 
-CPSA_KB_DIR: Path = SYSTEM_CONFIG.PROJECT_ROOT / "refrences" / "cpsa_kb"
+CPSA_KB_DIR: Path = SYSTEM_CONFIG.CPSA_KB_DIR
 TOC_MD_PATH: Path = CPSA_KB_DIR / "TOC.md"
 KB_INDEX_JSON_PATH: Path = CPSA_KB_DIR / "kb_index.json"
 
@@ -274,8 +274,18 @@ def _extract_scm_metadata_from_source(scm_path: Path, kb_dir: Path) -> Dict[str,
 def build_cpsa_kb_index(kb_dir: Path = CPSA_KB_DIR) -> Dict[str, Any]:
     """Scans all Markdown guides/manuals/catalogs and `.scm` examples in `kb_dir`,
     writes `kb_index.json`, and writes `TOC.md` with `rebuild_toc: false`.
+    If `kb_dir` is read-only (e.g. a system `site-packages` install), logs a warning
+    and returns the freshly built in-memory index payload without crashing.
     """
-    kb_dir.mkdir(parents=True, exist_ok=True)
+    if not kb_dir.exists():
+        try:
+            kb_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Could not create CPSA Knowledge Base directory %s (%s); continuing in read-only mode",
+                kb_dir,
+                exc,
+            )
     sections: List[Dict[str, Any]] = []
 
     for category in ("01_core_rules", "02_manuals", "04_examples_catalog"):
@@ -323,7 +333,15 @@ def build_cpsa_kb_index(kb_dir: Path = CPSA_KB_DIR) -> Dict[str, Any]:
     }
 
     index_path = kb_dir / "kb_index.json"
-    index_path.write_text(json.dumps(index_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        index_path.write_text(json.dumps(index_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        logger.warning(
+            "Could not write %s in read-only CPSA Knowledge Base directory %s (%s); using in-memory index",
+            index_path.name,
+            kb_dir,
+            exc,
+        )
 
     # Build human- and LLM-readable TOC.md with rebuild_toc: false frontmatter flag
     toc_lines: List[str] = [
@@ -378,13 +396,23 @@ def build_cpsa_kb_index(kb_dir: Path = CPSA_KB_DIR) -> Dict[str, Any]:
         ])
 
     toc_path = kb_dir / "TOC.md"
-    toc_path.write_text("\n".join(toc_lines), encoding="utf-8")
-    logger.info(
-        "Built CPSA Knowledge Base index (%d sections, %d .scm examples) and set rebuild_toc=false in %s",
-        len(sections),
-        len(scm_examples),
-        toc_path,
-    )
+    try:
+        toc_path.write_text("\n".join(toc_lines), encoding="utf-8")
+        logger.info(
+            "Built CPSA Knowledge Base index (%d sections, %d .scm examples) and set rebuild_toc=false in %s",
+            len(sections),
+            len(scm_examples),
+            toc_path,
+        )
+    except OSError as exc:
+        logger.warning(
+            "Could not write %s in read-only CPSA Knowledge Base directory %s (%s); serving in-memory index (%d sections, %d .scm examples)",
+            toc_path.name,
+            kb_dir,
+            exc,
+            len(sections),
+            len(scm_examples),
+        )
     return index_payload
 
 
@@ -589,7 +617,7 @@ class CPSAKnowledgeBase:
         query: Optional[str] = None,
         top_k: int = 3,
     ) -> List[Dict[str, Any]]:
-        """Tool 3: Filters and ranks the 151 official MITRE `.scm` examples by algebra,
+        """Tool 3: Filters and ranks the 149 official MITRE `.scm` examples by algebra,
         operators, assumption/goal keywords, and free-text query.
         """
         q_tokens = set(tokenize_cpsa_dsl(query or ""))
