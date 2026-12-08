@@ -1,10 +1,3 @@
----
-# Stage 2: JSON CPSA Generation (Constrained Protocol Semantic Extraction)
-# Slugs: nous/<model>, strata/<model>, ollama/<model>, gemini/<model>, openai/<model>, anthropic/<model>
-model: strata/unsloth-iq4_xs
-timeout: 3600
-max_tokens: 65536
----
 You are a formal methods expert in cryptographic protocol specification for MITRE CPSA 4.4.9.
 Your task is to analyze the provided verbatim protocol specification / RFC text and extract a complete, mathematically rigorous CPSAProtocolSpecification that is strictly 1-to-1 with the specification.
 

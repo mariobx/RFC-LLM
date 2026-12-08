@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src.rag_retriever_client import (
+from rfc_llm.rag_retriever_client import (
     CPSAKnowledgeBase,
     TOC_MD_PATH,
     build_cpsa_kb_index,
@@ -14,7 +14,7 @@ from src.rag_retriever_client import (
     parse_toc_rebuild_flag,
     run_agentic_cpsa_searcher,
 )
-from src.intermediate_representation.protocol_syntax_tree import (
+from rfc_llm.intermediate_representation.protocol_syntax_tree import (
     CPSAProtocolRole,
     CPSAProtocolSpecification,
     CPSAPreskeleton,
@@ -23,7 +23,7 @@ from src.intermediate_representation.protocol_syntax_tree import (
     CPSAVariableDeclaration,
     CPSASortEnum,
 )
-from src.verification_engine.compiler_diagnostic_repair import (
+from rfc_llm.verification_engine.compiler_diagnostic_repair import (
     repair_protocol_specification,
 )
 
@@ -210,11 +210,12 @@ def test_agentic_searcher_multi_tool_loop():
         )
     ]
 
-    with patch("src.rag_retriever_client.litellm.completion", side_effect=[mock_resp_turn1, mock_resp_turn2]):
+    with patch("rfc_llm.rag_retriever_client.litellm.completion", side_effect=[mock_resp_turn1, mock_resp_turn2]):
         guidance = run_agentic_cpsa_searcher(
             error_diagnostic="roletran: Received term cannot be fully destructured (enc n (pubk b))",
             failure_stage="roletran",
             failing_spec=spec,
+            model="openai/test-model",
             cycle_detected=True,
         )
 
@@ -234,14 +235,15 @@ def test_two_speed_repair_trigger_skips_searcher_on_fast_attempt_and_escalates()
         MagicMock(message=MagicMock(content=spec.model_dump_json()))
     ]
 
-    with patch("src.verification_engine.compiler_diagnostic_repair.run_agentic_cpsa_searcher") as mock_searcher, \
-         patch("src.verification_engine.compiler_diagnostic_repair.litellm.completion", return_value=mock_repair_resp):
+    with patch("rfc_llm.verification_engine.compiler_diagnostic_repair.run_agentic_cpsa_searcher") as mock_searcher, \
+         patch("rfc_llm.verification_engine.compiler_diagnostic_repair.litellm.completion", return_value=mock_repair_resp):
         # Attempt 1: Fast direct repair (use_agentic_searcher=False) -> searcher NOT called
         repaired_1 = repair_protocol_specification(
             failing_spec=spec,
             error_diagnostic="Cannot build (enc n (pubk b))",
             verbatim_slice="RFC slice",
             failure_stage="roletran",
+            model="openai/test-model",
             cycle_detected=False,
             use_agentic_searcher=False,
         )
@@ -255,6 +257,8 @@ def test_two_speed_repair_trigger_skips_searcher_on_fast_attempt_and_escalates()
             error_diagnostic="Cannot build (enc n (pubk b))",
             verbatim_slice="RFC slice",
             failure_stage="roletran",
+            model="openai/test-model",
+            query_model="openai/test-model",
             cycle_detected=False,
             use_agentic_searcher=True,
         )
@@ -267,8 +271,8 @@ def test_cost_tracker_per_role_and_batch_telemetry():
     `query`, `repair`) and batch USD costs and token counts, and emits `cost_updated` events.
     """
     import pytest
-    from src.cost_tracker import PipelineCostTracker
-    from src.pipeline_events import GLOBAL_EVENT_BUS
+    from rfc_llm.cost_tracker import PipelineCostTracker
+    from rfc_llm.pipeline_events import GLOBAL_EVENT_BUS
 
     tracker = PipelineCostTracker()
     tracker._catalog_fetched = True  # Use deterministic fallback table in unit tests
@@ -334,8 +338,8 @@ def test_snowball_error_classification_and_15s_timeout():
     """Verify default CPSA compile timeout is 15s and `is_snowball_state_error` strictly
     isolates state-space snowball errors from ordinary compiler/roletran diagnostics.
     """
-    from src.system_config import SYSTEM_CONFIG
-    from src.verification_engine.snowball_autopsy import (
+    from rfc_llm.system_config import SYSTEM_CONFIG
+    from rfc_llm.verification_engine.snowball_autopsy import (
         inject_herald_options_into_scm,
         is_snowball_state_error,
     )
@@ -369,7 +373,7 @@ def test_snowball_tier1_herald_portfolio_and_non_snowball_bypass(tmp_path):
     trigger the Tier 1 deterministic herald search-order portfolio and persist winning flags.
     """
     import pytest
-    from src.verification_engine.mitre_build_orchestrator import (
+    from rfc_llm.verification_engine.mitre_build_orchestrator import (
         CPSABuildError,
         execute_mitre_make_build,
     )
@@ -378,9 +382,9 @@ def test_snowball_tier1_herald_portfolio_and_non_snowball_bypass(tmp_path):
     scm_file.write_text('(herald "Proto")\n(defprotocol proto basic)\n', encoding="utf-8")
 
     # 1. Non-snowball error -> must NOT run Tier 1 portfolio (only 1 call to _run_make_with_hard_timeout)
-    with patch("src.verification_engine.mitre_build_orchestrator._ensure_cpsa_makefile"), \
+    with patch("rfc_llm.verification_engine.mitre_build_orchestrator._ensure_cpsa_makefile"), \
          patch(
-             "src.verification_engine.mitre_build_orchestrator._run_make_with_hard_timeout",
+             "rfc_llm.verification_engine.mitre_build_orchestrator._run_make_with_hard_timeout",
              return_value=(2, "", "cpsa4: Identifier bad_var unknown"),
          ) as mock_make:
         with pytest.raises(CPSABuildError) as exc_info:
@@ -403,9 +407,9 @@ def test_snowball_tier1_herald_portfolio_and_non_snowball_bypass(tmp_path):
         (cwd / "proto_shapes.xhtml").write_text("<html/>", encoding="utf-8")
         return (0, "ok", "")
 
-    with patch("src.verification_engine.mitre_build_orchestrator._ensure_cpsa_makefile"), \
+    with patch("rfc_llm.verification_engine.mitre_build_orchestrator._ensure_cpsa_makefile"), \
          patch(
-             "src.verification_engine.mitre_build_orchestrator._run_make_with_hard_timeout",
+             "rfc_llm.verification_engine.mitre_build_orchestrator._run_make_with_hard_timeout",
              side_effect=_fake_make_side_effect,
          ):
         artifacts = execute_mitre_make_build(scm_file, tmp_path, build_full_graph=False)
@@ -418,7 +422,7 @@ def test_snowball_tier2_autopsy_report_and_tier3_prompt_isolation():
     operation, critical term, and cloned primed variables, and `repair_protocol_specification`
     injects Tier 3 snowball directives ONLY on snowball errors.
     """
-    from src.verification_engine.snowball_autopsy import analyze_snowball_trace_text
+    from rfc_llm.verification_engine.snowball_autopsy import analyze_snowball_trace_text
 
     sample_snowball_txt = """
 (herald "Looping Protocol")
@@ -469,14 +473,15 @@ def test_snowball_tier2_autopsy_report_and_tier3_prompt_isolation():
         captured_prompts.append(kwargs["messages"][1]["content"])
         return mock_repair_resp
 
-    with patch("src.verification_engine.compiler_diagnostic_repair.run_agentic_cpsa_searcher", return_value="KB Rules"), \
-         patch("src.verification_engine.compiler_diagnostic_repair.litellm.completion", side_effect=_capture_completion):
+    with patch("rfc_llm.verification_engine.compiler_diagnostic_repair.run_agentic_cpsa_searcher", return_value="KB Rules"), \
+         patch("rfc_llm.verification_engine.compiler_diagnostic_repair.litellm.completion", side_effect=_capture_completion):
         # Normal error -> NO Tier-3 snowball block in prompt
         repair_protocol_specification(
             failing_spec=spec,
             error_diagnostic="Cannot build (enc n (pubk b))",
             verbatim_slice="RFC slice",
             failure_stage="solver",
+            model="openai/test-model",
             use_agentic_searcher=False,
         )
         assert "MANDATORY TIER-3 SNOWBALL STATE RECOVERY PROTOCOL" not in captured_prompts[-1]
@@ -487,6 +492,7 @@ def test_snowball_tier2_autopsy_report_and_tier3_prompt_isolation():
             error_diagnostic=f"MITRE CPSA compilation timed out after 15 seconds\n\n{report}",
             verbatim_slice="RFC slice",
             failure_stage="solver",
+            model="openai/test-model",
             use_agentic_searcher=False,
         )
         assert "MANDATORY TIER-3 SNOWBALL STATE RECOVERY PROTOCOL" in captured_prompts[-1]
@@ -499,7 +505,7 @@ def test_csv_logger_upsert_overwrites_by_rfc_id_and_logs_all_model_columns(tmp_p
     for every model role (`router`, `extraction`, `query`, `repair`).
     """
     import csv
-    from src.logging_config import PipelineMetricsCSVLogger
+    from rfc_llm.logging_config import PipelineMetricsCSVLogger
 
     csv_file = tmp_path / "pipeline_runs.csv"
     logger_csv = PipelineMetricsCSVLogger(csv_path=csv_file)

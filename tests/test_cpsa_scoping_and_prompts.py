@@ -1,11 +1,11 @@
-"""Unit Tests for MITRE CPSA 4.4.9 Keyword/Sort Scoping and Externalized prompts/ Frontmatter Loader."""
+"""Unit Tests for MITRE CPSA 4.4.9 Keyword/Sort Scoping and Pure-Markdown prompts/ Loader."""
 
 from pathlib import Path
 import pytest
 
-from src.intermediate_representation.algebraic_sorts import CPSASortEnum
-from src.intermediate_representation.cpsa_grammar import validate_cpsa_term_syntax
-from src.intermediate_representation.protocol_syntax_tree import (
+from rfc_llm.intermediate_representation.algebraic_sorts import CPSASortEnum
+from rfc_llm.intermediate_representation.cpsa_grammar import validate_cpsa_term_syntax
+from rfc_llm.intermediate_representation.protocol_syntax_tree import (
     CPSAPreskeleton,
     CPSAProtocolRole,
     CPSAProtocolSpecification,
@@ -13,7 +13,8 @@ from src.intermediate_representation.protocol_syntax_tree import (
     CPSATraceEvent,
     CPSAVariableDeclaration,
 )
-from src.prompt_loader import (
+from rfc_llm.prompt_loader import (
+    ALL_PROMPT_FILES,
     PROMPT_APPLICABILITY_GATE,
     PROMPT_COMPILER_REPAIR,
     PROMPT_PROTOCOL_EXTRACTION,
@@ -23,15 +24,13 @@ from src.prompt_loader import (
     PROMPT_THINK_SYNTHESIZER,
     build_schema_system_prompt,
     load_prompt,
-    load_prompt_spec,
-    resolve_prompt_model,
 )
-from src.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG
 
 
-def test_externalized_prompts_load_frontmatter_strip_yaml_and_fallback(tmp_path: Path):
-    """Verify all 7 prompt templates in prompts/ load YAML frontmatter cleanly and strip it from prompt bodies."""
-    for prompt_filename in (
+def test_externalized_prompts_load_pure_markdown_and_fallback(tmp_path: Path):
+    """Verify all prompt templates in prompts/ are pure Markdown with zero YAML frontmatter and have built-in fallbacks."""
+    expected_core_prompts = {
         PROMPT_APPLICABILITY_GATE,
         PROMPT_SECTION_ROUTER,
         PROMPT_PROTOCOL_EXTRACTION,
@@ -39,61 +38,81 @@ def test_externalized_prompts_load_frontmatter_strip_yaml_and_fallback(tmp_path:
         PROMPT_RAG_QUERY_FORMULATION,
         PROMPT_COMPILER_REPAIR,
         PROMPT_THINK_SYNTHESIZER,
-    ):
-        spec = load_prompt_spec(prompt_filename)
-        assert spec.model and "/" in spec.model
-        assert spec.timeout > 0
-        assert len(spec.body) > 100
-        assert not spec.body.startswith("---")
+    }
+    assert expected_core_prompts.issubset(set(ALL_PROMPT_FILES))
 
+    for prompt_filename in ALL_PROMPT_FILES:
         text = load_prompt(prompt_filename)
-        assert text == spec.body
-        assert "model:" not in text.splitlines()[0]
+        assert len(text) > 100
+        assert not text.startswith("---")
+        first_line = text.splitlines()[0].lower()
+        assert not first_line.startswith("model:")
+        assert not first_line.startswith("max_tokens:")
 
-    # Verify schema attachment helper omits YAML frontmatter
+    # Verify schema attachment helper produces pure Markdown + JSON schema without YAML frontmatter
     schema_prompt = build_schema_system_prompt(PROMPT_PROTOCOL_EXTRACTION, CPSAProtocolSpecification)
     assert not schema_prompt.startswith("---")
     assert "Respond strictly with a valid JSON object matching this schema:" in schema_prompt
     assert '"CPSAProtocolSpecification"' in schema_prompt
 
     # Verify fallback when directory has no files
-    fallback_spec = load_prompt_spec(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
-    assert "MITRE CPSA 4.4.9" in fallback_spec.body
-    assert fallback_spec.model
+    fallback_body = load_prompt(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
+    assert "MITRE CPSA 4.4.9" in fallback_body
 
 
-def test_prompt_frontmatter_live_hot_reload_and_strata_routing(tmp_path: Path):
-    """Editing YAML frontmatter in prompts/*.md hot-reloads model/timeout immediately; strata/ routes to STRATA_API_BASE."""
+def test_prompt_live_hot_reload_stage_resolution_and_strata_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Editing prompts/*.md hot-reloads immediately; SYSTEM_CONFIG resolves stage overrides and routes strata/."""
     gate_file = tmp_path / PROMPT_APPLICABILITY_GATE
-    gate_file.write_text(
-        "---\nmodel: strata/unsloth-iq4_xs\ntimeout: 45\ntemperature: 0.0\n---\nPrompt v1 body text.",
-        encoding="utf-8",
+    gate_file.write_text("Prompt v1 body text.", encoding="utf-8")
+    assert load_prompt(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path) == "Prompt v1 body text."
+
+    # Hot-reload edited markdown file mid-run
+    gate_file.write_text("Prompt v2 body text.", encoding="utf-8")
+    assert load_prompt(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path) == "Prompt v2 body text."
+
+    # Stage config resolution (stage override > global model > RFC_LLM_MODEL)
+    stage_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
+        "router",
+        model="strata/unsloth-iq4_xs",
+        timeout=45,
+        temperature=0.0,
     )
-    spec_v1 = load_prompt_spec(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
-    assert spec_v1.model == "strata/unsloth-iq4_xs"
-    assert spec_v1.timeout == 45
-    assert spec_v1.temperature == 0.0
-    assert spec_v1.body == "Prompt v1 body text."
+    assert stage_cfg.model == "strata/unsloth-iq4_xs"
+    assert stage_cfg.timeout == 45
+    assert stage_cfg.temperature == 0.0
+    assert stage_cfg.max_tokens is None
 
-    # Hot-swap model mid-run by editing the markdown file
-    gate_file.write_text(
-        "---\nmodel: ollama/qwen3.8:27b\ntimeout: 90\n---\nPrompt v2 body text.",
-        encoding="utf-8",
+    assert (
+        SYSTEM_CONFIG.resolve_model(
+            "router",
+            stage_model="gemini/gemini-2.5-pro",
+            global_model="ollama/qwen3.8:27b",
+        )
+        == "gemini/gemini-2.5-pro"
     )
-    spec_v2 = load_prompt_spec(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
-    assert spec_v2.model == "ollama/qwen3.8:27b"
-    assert spec_v2.timeout == 90
-    assert spec_v2.body == "Prompt v2 body text."
+    assert (
+        SYSTEM_CONFIG.resolve_model(
+            "router",
+            stage_model=None,
+            global_model="ollama/qwen3.8:27b",
+        )
+        == "ollama/qwen3.8:27b"
+    )
 
-    # CLI override takes precedence over frontmatter
-    assert resolve_prompt_model(PROMPT_APPLICABILITY_GATE, override_model="gemini/gemini-2.5-pro", prompts_dir=tmp_path) == "gemini/gemini-2.5-pro"
-    assert resolve_prompt_model(PROMPT_APPLICABILITY_GATE, override_model=None, prompts_dir=tmp_path) == "ollama/qwen3.8:27b"
+    # Missing model fails fast when no CLI flag or RFC_LLM_MODEL is configured
+    monkeypatch.delenv("RFC_LLM_MODEL", raising=False)
+    monkeypatch.setattr(SYSTEM_CONFIG, "RFC_LLM_MODEL", None)
+    with pytest.raises(ValueError, match="No LLM model configured"):
+        SYSTEM_CONFIG.resolve_model("router")
 
-    # First-class strata/<model> LiteLLM routing
+    # First-class strata/<model> LiteLLM routing omits max_tokens when max_tokens=None
     strata_kwargs = SYSTEM_CONFIG.get_llm_kwargs("strata/unsloth-iq4_xs", temperature=0.0)
     assert strata_kwargs["model"] == "openai/strata/unsloth-iq4_xs"
     assert strata_kwargs["api_base"] == SYSTEM_CONFIG.STRATA_API_BASE
     assert strata_kwargs["api_key"] == SYSTEM_CONFIG.STRATA_API_KEY
+    assert "max_tokens" not in strata_kwargs
 
 
 def test_logic_only_sorts_forbidden_in_role_and_skeleton_vars():

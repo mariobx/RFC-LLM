@@ -1,0 +1,607 @@
+"""SFT/DPO Dataset Construction, Trajectory Discovery, and Bundle Materialization."""
+
+import copy
+import datetime as dt
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from rfc_llm.generate_think.hygiene import (
+    DEFAULT_JSON_SYSTEM_PROMPT_MODE,
+    _artifact_filenames,
+    _clean_compiler_diagnostic,
+    _clean_rfc_title,
+    _clean_scm_herald_repair_logs,
+    _clean_spec_slice,
+    _normalize_json_system_prompt_mode,
+    _normalize_target_format,
+    _serialize_protocol_ast_json,
+    _strip_archival_scm_headers,
+)
+from rfc_llm.generate_think.think_schema import DPOContrastivePair, ThinkArtifactBundle
+from rfc_llm.intermediate_representation.cpsa_grammar import CPSA_TERM_JSON_SCHEMA
+from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
+from rfc_llm.logging_config import get_pipeline_logger
+from rfc_llm.prompt_loader import PROMPT_PROTOCOL_EXTRACTION, load_prompt
+
+__all__ = [
+    "TIER_RANK",
+    "SFT_SYSTEM_PROMPT",
+    "SFT_JSON_COMPACT_SYSTEM_PROMPT",
+    "build_json_sft_system_prompt",
+    "discover_trajectories",
+    "update_metadata_index_with_think_file",
+    "materialize_protocol_bundle",
+    "_deduplicate_cpsa_term_schema",
+    "_build_sft_and_dpo_records",
+    "_resolve_index_trajectory_path",
+    "_normalize_protocol_dedup_key",
+    "_candidate_quality_score",
+    "_can_reuse_existing_think",
+    "_render_chatml_training_text",
+    "_write_companion_training_files",
+    "_atomic_write_json",
+]
+
+logger = get_pipeline_logger("think_synthesizer")
+
+# Quality tier ranking for filtering
+TIER_RANK: Dict[str, int] = {
+    "GOLD": 4,
+    "SILVER": 3,
+    "BRONZE": 2,
+    "REJECTED": 1,
+    "INELIGIBLE": 0,
+}
+
+SFT_SYSTEM_PROMPT: str = (
+    "You are a formal methods expert specializing in MITRE CPSA 4.4.9. "
+    "Given a cryptographic protocol specification, reason step-by-step inside <think>...</think> tags "
+    "about the participating principals, message algebra sorts, role traces, origination and "
+    "executability invariants, and Point-of-View and secrecy preskeletons, then emit a formally "
+    "verifiable CPSA Scheme (.scm) specification."
+)
+
+SFT_JSON_COMPACT_SYSTEM_PROMPT: str = (
+    "You are a formal methods expert specializing in MITRE CPSA 4.4.9 and RFC-LLM's "
+    "CPSAProtocolSpecification JSON Intermediate Representation. "
+    "Given a cryptographic protocol specification, reason step-by-step inside <think>...</think> tags "
+    "about the participating principals, message_algebra ('basic' or 'diffie-hellman'), role variables "
+    "({name, sort, description, rfc_field}), ordered trace events ({direction, channel, message_term}) "
+    "using prefix operator arrays (['enc', ..., key], ['cat', ...], ['hash', ...], ['pubk', ...], "
+    "['privk', ...], ['invk', ...], ['ltk', ...], ['exp', ['gen'], 'x']), executability lists "
+    "(inputs, outputs, unique_originating, unique_generated, non_originating), primary_secrecy_goals, "
+    "and Point-of-View and secrecy skeletons (variables, strands, non_originating, unique_originating, "
+    "unique_generated, listeners, facts). After </think>, emit ONLY a raw, valid, pretty-printed "
+    "CPSAProtocolSpecification JSON object (omitting null and empty-default fields, with a concise "
+    "protocol title in herald_comment if included, no markdown fences, and no raw Lisp .scm code)."
+)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Atomically writes JSON to `path` via a sibling temporary file + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _deduplicate_cpsa_term_schema(raw_schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Hoists repeated inline copies of `CPSA_TERM_JSON_SCHEMA` into `$defs.CPSATerm` `$ref`s.
+
+    Reduces `CPSAProtocolSpecification.model_json_schema()` from ~41 KB (43 duplicated `anyOf`
+    blocks) down to ~12 KB while preserving exact JSON Schema semantics.
+    """
+    schema = copy.deepcopy(raw_schema)
+    term_anyof = CPSA_TERM_JSON_SCHEMA.get("anyOf")
+    term_desc = CPSA_TERM_JSON_SCHEMA.get("description")
+    found_term = False
+
+    def _rewrite(node: Any) -> Any:
+        nonlocal found_term
+        if isinstance(node, dict):
+            if node.get("anyOf") == term_anyof:
+                found_term = True
+                ref_obj: Dict[str, Any] = {"$ref": "#/$defs/CPSATerm"}
+                node_desc = node.get("description")
+                if node_desc and node_desc != term_desc:
+                    ref_obj["description"] = node_desc
+                return ref_obj
+            return {k: _rewrite(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_rewrite(item) for item in node]
+        return node
+
+    rewritten = _rewrite(schema)
+    if found_term:
+        rewritten.setdefault("$defs", {})["CPSATerm"] = copy.deepcopy(CPSA_TERM_JSON_SCHEMA)
+    return rewritten
+
+
+def build_json_sft_system_prompt(json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE) -> str:
+    """Builds the SFT/DPO system prompt for `--target-format json` completions."""
+    mode = _normalize_json_system_prompt_mode(json_system_prompt_mode)
+    if mode == "compact":
+        return SFT_JSON_COMPACT_SYSTEM_PROMPT
+    dedup_schema = _deduplicate_cpsa_term_schema(CPSAProtocolSpecification.model_json_schema())
+    schema_str = json.dumps(dedup_schema, indent=2)
+    if mode == "stage2":
+        stage2_body = load_prompt(PROMPT_PROTOCOL_EXTRACTION)
+        return (
+            "First reason step-by-step inside <think>...</think> tags about the protocol specification "
+            "and CPSA 4.4.9 JSON-IR invariants, then immediately after </think> emit ONLY the raw, valid "
+            "CPSAProtocolSpecification JSON object (omitting null and empty-default fields, no markdown fences).\n\n"
+            f"{stage2_body}\n\n"
+            "CRITICAL OUTPUT FORMAT REQUIREMENT:\n"
+            "You MUST return ONLY a valid JSON object matching this exact schema "
+            "(return a populated JSON instance, NOT the schema itself):\n"
+            f"{schema_str}"
+        )
+    return (
+        f"{SFT_JSON_COMPACT_SYSTEM_PROMPT}\n\n"
+        f"REQUIRED CPSAProtocolSpecification JSON SCHEMA (return a populated JSON instance, NOT the schema):\n"
+        f"{schema_str}"
+    )
+
+
+def _build_sft_and_dpo_records(
+    trajectory_data: Dict[str, Any],
+    thinking_block: str,
+    target_format: str = "scm",
+    json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
+) -> Tuple[List[Dict[str, str]], List[DPOContrastivePair]]:
+    """Constructs the clean 3-turn SFT chat payload (free of post-hoc solver headers and scraper noise)
+    and compiler-verified DPO contrastive pairs sharing identical `<think>` prefixes and symmetric
+    target serialization to prevent length/format/schema-key reward hacking.
+    """
+    fmt = _normalize_target_format(target_format)
+    rfc_meta = trajectory_data.get("rfc_metadata", {})
+    rfc_id = rfc_meta.get("rfc_id", "Unknown RFC")
+    rfc_title = _clean_rfc_title(rfc_meta.get("rfc_title"))
+    protocol_name_meta = rfc_meta.get("protocol_name", "")
+    raw_slice = (
+        rfc_meta.get("rfc_style_slice")
+        or rfc_meta.get("debloated_rfc_slice")
+        or rfc_meta.get("verbatim_rfc_slice", "")
+    )
+    verbatim_slice = _clean_spec_slice(raw_slice)
+
+    final_out = trajectory_data.get("final_verified_output", {})
+    if fmt == "json":
+        final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
+        final_target_clean = _serialize_protocol_ast_json(
+            final_ast,
+            validate=True,
+            rfc_title=rfc_title,
+            protocol_name=protocol_name_meta,
+        )
+        if not final_target_clean:
+            raise ValueError(
+                f"Cannot build JSON-target SFT/DPO record for {rfc_id}: trajectory has neither final_ast nor initial_ast."
+            )
+        system_prompt = build_json_sft_system_prompt(json_system_prompt_mode)
+        user_message = (
+            f"Synthesize a formally verified MITRE CPSA 4.4.9 CPSAProtocolSpecification JSON specification "
+            f"for {rfc_id} ({rfc_title}) from the following protocol specification:\n\n{verbatim_slice}"
+        )
+    else:
+        raw_final_scm = (
+            final_out.get("final_scm_with_header")
+            or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
+            or ""
+        )
+        final_target_clean = _clean_scm_herald_repair_logs(
+            _strip_archival_scm_headers(raw_final_scm),
+            rfc_title=rfc_title,
+            protocol_name=protocol_name_meta,
+        )
+        system_prompt = SFT_SYSTEM_PROMPT
+        user_message = (
+            f"Synthesize a formally verified MITRE CPSA 4.4.9 specification for {rfc_id} ({rfc_title}) "
+            f"from the following protocol specification:\n\n{verbatim_slice}"
+        )
+
+    chosen_completion = f"{thinking_block}\n\n{final_target_clean}"
+
+    prompt_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message},
+    ]
+    sft_messages = prompt_messages + [
+        {"role": "assistant", "content": chosen_completion},
+    ]
+
+    dpo_pairs: List[DPOContrastivePair] = []
+    for stage_key, stage_label in (
+        ("stage5_preflight_gate", "stage5_roletran"),
+        ("stage6_cpsa4_solver", "stage6_cpsa4"),
+    ):
+        stage_obj = trajectory_data.get(stage_key, {})
+        for att in stage_obj.get("repair_attempts", []):
+            if fmt == "json":
+                # Validate & normalize rejected_ast identically to chosen final_ast so schema-default
+                # keys never create a spurious DPO shortcut (falls back safely if invalid).
+                rejected_target_clean = _serialize_protocol_ast_json(
+                    att.get("rejected_ast"),
+                    validate=True,
+                    rfc_title=rfc_title,
+                    protocol_name=protocol_name_meta,
+                )
+            else:
+                rejected_target_clean = _clean_scm_herald_repair_logs(
+                    _strip_archival_scm_headers(att.get("rejected_scm") or ""),
+                    rfc_title=rfc_title,
+                    protocol_name=protocol_name_meta,
+                )
+            if not rejected_target_clean or rejected_target_clean == final_target_clean:
+                continue
+            diag = _clean_compiler_diagnostic(
+                att.get("parsed_diagnostic") or att.get("raw_stderr"),
+                fallback="Compiler verification failure",
+            )
+            dpo_pairs.append(
+                DPOContrastivePair(
+                    stage=stage_label,
+                    attempt_number=int(att.get("attempt_number", 1)),
+                    compiler_diagnostic=diag,
+                    rag_query=att.get("rag_query"),
+                    retrieved_chunk_ids=list(att.get("retrieved_chunk_ids", [])),
+                    prompt_messages=prompt_messages,
+                    chosen_response=chosen_completion,
+                    rejected_response=f"{thinking_block}\n\n{rejected_target_clean}",
+                )
+            )
+
+    return sft_messages, dpo_pairs
+
+
+def _resolve_index_trajectory_path(raw_path: str, index_dir: Path) -> Optional[Path]:
+    """Resolves a trajectory path from `metadata_index.json`, falling back to local
+    relative remapping when runs were copied from another machine (e.g. `/home/mariobx/...`).
+    """
+    if not raw_path:
+        return None
+    direct = Path(raw_path)
+    if direct.exists() and direct.is_file():
+        return direct.resolve()
+
+    # Fallback 1: <index_dir>/<protocol_folder>/<stem>_trajectory.json
+    if direct.parent.name and direct.name:
+        remapped_nested = index_dir / direct.parent.name / direct.name
+        if remapped_nested.exists() and remapped_nested.is_file():
+            return remapped_nested.resolve()
+
+    # Fallback 2: <index_dir>/<stem>_trajectory.json
+    if direct.name:
+        remapped_flat = index_dir / direct.name
+        if remapped_flat.exists() and remapped_flat.is_file():
+            return remapped_flat.resolve()
+
+    return None
+
+
+def _normalize_protocol_dedup_key(traj_data: Dict[str, Any], traj_path: Path) -> str:
+    """Computes a canonical protocol deduplication key across multi-run batches."""
+    rfc_meta = traj_data.get("rfc_metadata", {})
+    rfc_id = str(rfc_meta.get("rfc_id") or "").strip()
+    if rfc_id and rfc_id.lower() not in ("unknown rfc", "unknown", "none"):
+        return re.sub(r"[\s_-]+", "_", rfc_id.lower()).strip("_")
+    return re.sub(r"[\s_-]+", "_", traj_path.parent.name.lower()).strip("_")
+
+
+def _candidate_quality_score(traj_data: Dict[str, Any]) -> Tuple[int, int, int]:
+    """Scores a trajectory candidate for best-of-N deduplication:
+    (TIER_RANK, realized_shapes_count, -total_repairs).
+    """
+    tier = str(traj_data.get("quality_assessment", {}).get("quality_tier", "REJECTED")).upper()
+    tier_rank = TIER_RANK.get(tier, 0)
+    shapes = int(
+        traj_data.get("stage6_cpsa4_solver", {})
+        .get("shapes_analysis_from_shapes_txt", {})
+        .get("total_realized_shapes", 0)
+        or 0
+    )
+    s5_repairs = len(traj_data.get("stage5_preflight_gate", {}).get("repair_attempts", []) or [])
+    s6_repairs = len(traj_data.get("stage6_cpsa4_solver", {}).get("repair_attempts", []) or [])
+    return (tier_rank, shapes, -(s5_repairs + s6_repairs))
+
+
+def discover_trajectories(
+    target_paths: List[Path],
+    min_tier: str = "BRONZE",
+    deduplicate: bool = True,
+) -> List[Tuple[Path, Optional[Path]]]:
+    """Discovers `<protocol>_trajectory.json` files across one or more run directories,
+    `metadata_index.json` files, RFC directories, or individual trajectory files.
+
+    Handles stale remote paths inside `metadata_index.json` by remapping relative to the
+    local run directory and merging with recursive `*_trajectory.json` discovery.
+    Filters by `min_tier` and optionally deduplicates across targets by canonical protocol ID,
+    keeping the highest-scoring `(TIER_RANK, shapes_count, -total_repairs)` candidate.
+    """
+    min_rank = TIER_RANK.get(min_tier.upper(), 2)
+    raw_candidates: List[Tuple[Path, Optional[Path]]] = []
+    seen_paths: set = set()
+
+    def _add_candidate(traj_file: Path, root: Optional[Path]) -> None:
+        resolved = traj_file.resolve()
+        if resolved not in seen_paths and resolved.is_file():
+            seen_paths.add(resolved)
+            raw_candidates.append((resolved, root.resolve() if root else None))
+
+    for raw_target in target_paths:
+        target = Path(raw_target).resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"Target path does not exist: {target}")
+
+        if target.is_file():
+            if target.name == "metadata_index.json":
+                root = target.parent
+                try:
+                    idx_data = json.loads(target.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Failed reading %s (%s); falling back to directory scan.", target, exc)
+                    idx_data = {}
+                for raw_p in idx_data.get("metadata_json_files", []):
+                    resolved = _resolve_index_trajectory_path(str(raw_p), root)
+                    if resolved:
+                        _add_candidate(resolved, root)
+                for disk_traj in sorted(root.rglob("*_trajectory.json")):
+                    _add_candidate(disk_traj, root)
+            elif target.name.endswith("_trajectory.json"):
+                _add_candidate(target, target.parent.parent)
+            else:
+                raise ValueError(
+                    f"Unsupported file target: {target}. Provide a *_trajectory.json or metadata_index.json."
+                )
+        elif target.is_dir():
+            index_candidate = target / "metadata_index.json"
+            if index_candidate.exists():
+                root = target
+                try:
+                    idx_data = json.loads(index_candidate.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Failed reading %s (%s); falling back to directory scan.", index_candidate, exc)
+                    idx_data = {}
+                for raw_p in idx_data.get("metadata_json_files", []):
+                    resolved = _resolve_index_trajectory_path(str(raw_p), root)
+                    if resolved:
+                        _add_candidate(resolved, root)
+                for disk_traj in sorted(root.rglob("*_trajectory.json")):
+                    _add_candidate(disk_traj, root)
+            else:
+                direct_trajs = sorted(target.glob("*_trajectory.json"))
+                if direct_trajs:
+                    # Single protocol directory
+                    inferred_root = (
+                        target.parent
+                        if (target.parent / "metadata_index.json").exists()
+                        else target
+                    )
+                    for disk_traj in direct_trajs:
+                        _add_candidate(disk_traj, inferred_root)
+                else:
+                    for disk_traj in sorted(target.rglob("*_trajectory.json")):
+                        _add_candidate(disk_traj, target)
+
+    filtered: List[Tuple[Path, Optional[Path], Dict[str, Any]]] = []
+    for traj_path, root in raw_candidates:
+        try:
+            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Skipping unreadable trajectory file %s: %s", traj_path, exc)
+            continue
+
+        tier = str(traj_data.get("quality_assessment", {}).get("quality_tier", "REJECTED")).upper()
+        if TIER_RANK.get(tier, 0) < min_rank:
+            logger.info("Skipping %s (quality_tier=%s < min_tier=%s)", traj_path.name, tier, min_tier)
+            continue
+        filtered.append((traj_path, root, traj_data))
+
+    if not deduplicate:
+        return [(traj_path, root) for traj_path, root, _ in filtered]
+
+    # Deduplicate by canonical protocol key while preserving first-seen order
+    best_by_key: Dict[str, Tuple[Tuple[int, int, int], Path, Optional[Path]]] = {}
+    ordered_keys: List[str] = []
+    for traj_path, root, traj_data in filtered:
+        key = _normalize_protocol_dedup_key(traj_data, traj_path)
+        score = _candidate_quality_score(traj_data)
+        if key not in best_by_key:
+            ordered_keys.append(key)
+            best_by_key[key] = (score, traj_path, root)
+        elif score > best_by_key[key][0]:
+            logger.info(
+                "Deduplicating '%s': upgrading to %s (score=%s > %s)",
+                key,
+                traj_path,
+                score,
+                best_by_key[key][0],
+            )
+            best_by_key[key] = (score, traj_path, root)
+
+    return [(best_by_key[k][1], best_by_key[k][2]) for k in ordered_keys]
+
+
+def _can_reuse_existing_think(
+    think_json_path: Path,
+    mode: str,
+    overwrite: bool,
+    target_format: str = "scm",
+    json_system_prompt_mode: Optional[str] = None,
+) -> bool:
+    """Returns True if an existing valid `<stem>_think*.json` should be reused instead of regenerated."""
+    if overwrite or not think_json_path.exists():
+        return False
+    fmt = _normalize_target_format(target_format)
+    try:
+        existing = ThinkArtifactBundle.model_validate_json(think_json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if existing.target_format != fmt:
+        return False
+    if fmt == "json" and json_system_prompt_mode is not None:
+        if (existing.json_system_prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE) != _normalize_json_system_prompt_mode(json_system_prompt_mode):
+            return False
+    # If explicitly requesting LLM synthesis, upgrade deterministic stubs instead of skipping them
+    if mode == "llm" and existing.synthesis_mode == "deterministic_ast_compiler":
+        return False
+    return True
+
+
+def update_metadata_index_with_think_file(
+    run_root_dir: Path,
+    trajectory_json_path: Path,
+    think_json_path: Path,
+    target_format: str = "scm",
+) -> Optional[Path]:
+    """Updates `metadata_index.json` in `run_root_dir` to register the generated `<protocol>_think*.json`."""
+    index_path = run_root_dir / "metadata_index.json"
+    if not index_path.exists():
+        return None
+
+    try:
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    fmt = _normalize_target_format(target_format)
+    list_key = "think_json_ir_files" if fmt == "json" else "think_json_files"
+    entry_key = "think_json_ir_file" if fmt == "json" else "think_json_file"
+
+    now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    index_data["updated_at_utc"] = now_utc
+
+    if list_key not in index_data:
+        index_data[list_key] = []
+
+    think_abs = str(think_json_path.resolve())
+    traj_abs = str(trajectory_json_path.resolve())
+    traj_rel_sig = (trajectory_json_path.parent.name, trajectory_json_path.name)
+
+    if think_abs not in index_data[list_key]:
+        index_data[list_key].append(think_abs)
+
+    for run_entry in index_data.get("runs", []):
+        entry_meta = run_entry.get("metadata_json_file") or ""
+        entry_path = Path(entry_meta) if entry_meta else None
+        if entry_meta == traj_abs or (
+            entry_path is not None and (entry_path.parent.name, entry_path.name) == traj_rel_sig
+        ):
+            run_entry[entry_key] = think_abs
+
+    index_path.write_text(json.dumps(index_data, indent=2), encoding="utf-8")
+    return index_path
+
+
+def materialize_protocol_bundle(
+    rfc_dir: Path,
+    think_json_path: Optional[Path],
+    bundle_root: Path,
+    folder_name: Optional[str] = None,
+    target_format: str = "scm",
+) -> Path:
+    """Copies every artifact for a single protocol (`.scm`, `*_shapes.*`, `.xhtml`, `.txt`,
+    `*_trajectory.json`, `*_think.json`, `verbatim_slice.txt`, `initial_ast.json`,
+    `intake_checkpoint.json`, `events.jsonl`, `run.log`, `Makefile`, `cpsa4.mk`,
+    `cpsa4prolog.pl`, `Make4.hs`, `*_slices/`) into `<bundle_root>/<folder_name>/`.
+
+    Skips unrelated Phase 3 `<think>` / training files from `rfc_dir` whose target format does not
+    match `target_format`, preventing `.scm` think artifacts from leaking into a fresh JSON bundle.
+    """
+    fmt = _normalize_target_format(target_format)
+    rfc_dir = rfc_dir.resolve()
+    bundle_root = bundle_root.resolve()
+    dest_dir = (bundle_root / (folder_name or rfc_dir.name)).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    _phase3_suffixes = (
+        "_think.json",
+        "_think_json.json",
+        "_train.txt",
+        "_json_train.txt",
+        "_sft.jsonl",
+        "_json_sft.jsonl",
+    )
+
+    if dest_dir != rfc_dir:
+        for item in rfc_dir.iterdir():
+            if item.name == ".git":
+                continue
+            if item.is_file() and item.name.endswith(_phase3_suffixes):
+                # Do not blindly copy pre-existing Phase 3 outputs from a different format
+                if fmt == "json":
+                    continue
+                if item.name.endswith(("_think_json.json", "_json_train.txt", "_json_sft.jsonl")):
+                    continue
+            target_item = dest_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, target_item, dirs_exist_ok=True)
+            elif item.is_file():
+                shutil.copy2(item, target_item)
+
+    if think_json_path and think_json_path.exists():
+        resolved_think = think_json_path.resolve()
+        dest_name = (
+            re.sub(r"_think_json\.json$", "_think.json", resolved_think.name)
+            if fmt == "json"
+            else resolved_think.name
+        )
+        dest_think = dest_dir / dest_name
+        if resolved_think != dest_think.resolve():
+            shutil.copy2(resolved_think, dest_think)
+
+    return dest_dir
+
+
+def _render_chatml_training_text(sft_messages: List[Dict[str, str]]) -> str:
+    """Renders 3-turn SFT messages into the exact full ChatML training text sequence."""
+    blocks: List[str] = []
+    for msg in sft_messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        blocks.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+    return "\n".join(blocks) + "\n"
+
+
+def _write_companion_training_files(
+    dest_dir: Path,
+    stem: str,
+    bundle_dict: Dict[str, Any],
+    in_place: bool = True,
+) -> None:
+    """Writes standalone per-protocol `<stem>[_json]_train.txt` (full ChatML training stream)
+    and `<stem>[_json]_sft.jsonl` (single-record SFT JSONL) right inside the protocol directory.
+    """
+    sft_messages = bundle_dict.get("sft_messages") or []
+    if not sft_messages:
+        return
+
+    fmt = _normalize_target_format(bundle_dict.get("target_format", "scm"))
+    names = _artifact_filenames(stem, target_format=fmt, in_place=in_place)
+
+    train_txt_path = dest_dir / names["train"]
+    train_txt_path.write_text(_render_chatml_training_text(sft_messages), encoding="utf-8")
+
+    prompt_chars = sum(len(m.get("content", "")) for m in sft_messages[:2])
+    completion_chars = len(sft_messages[-1].get("content", ""))
+    sft_record = {
+        "run_id": bundle_dict.get("run_id", ""),
+        "rfc_id": bundle_dict.get("rfc_id", ""),
+        "protocol_name": bundle_dict.get("protocol_name", stem),
+        "algebra": bundle_dict.get("algebra", "basic"),
+        "target_format": fmt,
+        "spec_body_sha256": bundle_dict.get("spec_body_sha256") or "",
+        "quality_tier": bundle_dict.get("quality_tier", ""),
+        "synthesis_mode": bundle_dict.get("synthesis_mode", ""),
+        "synthesis_model": bundle_dict.get("synthesis_model") or "",
+        "prompt_chars": prompt_chars,
+        "completion_chars": completion_chars,
+        "est_total_tokens": (prompt_chars + completion_chars) // 4,
+        "messages": sft_messages,
+    }
+    sft_jsonl_path = dest_dir / names["sft"]
+    sft_jsonl_path.write_text(json.dumps(sft_record) + "\n", encoding="utf-8")

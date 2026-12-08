@@ -251,3 +251,6 @@ refrences/reports/*200*.jsonl
 
 # Root HTML mirror
 /embedding_clusters.html
+
+# Local scratch input protocol directories
+input_*/

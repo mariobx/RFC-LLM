@@ -9,23 +9,35 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from src.generate_think.cli import resolve_output_bundle_dir
-from src.generate_think.think_schema import SynthesizedReasoningSteps, ThinkArtifactBundle
-from src.system_config import SYSTEM_CONFIG
-from src.generate_think.dspy_think_synthesizer import (
+from rfc_llm.cli.think_cmd import resolve_output_bundle_dir
+from rfc_llm.generate_think.think_schema import (
+    SynthesizedJsonReasoningSteps,
+    SynthesizedReasoningSteps,
+    ThinkArtifactBundle,
+)
+from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
+from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.generate_think.dspy_think_synthesizer import (
+    CPSAHindsightJsonReasoningSignature,
+    CPSAHindsightReasoningSignature,
+    CPSAHindsightThinkModule,
+    _clean_herald_comment,
     _clean_rfc_title,
+    _clean_scm_herald_repair_logs,
     _clean_spec_slice,
     _humanize_compiler_diagnostic,
     _parse_think_synthesizer_json,
     _sanitize_hindsight_leakage,
     _strip_archival_scm_headers,
+    build_json_sft_system_prompt,
     compile_deterministic_reasoning_steps,
+    compute_spec_body_sha256,
     discover_trajectories,
     generate_think_for_trajectory,
     process_run_directory,
     process_targets,
 )
-from src.visualizer.think_server import ThinkVisualizerServer
+from rfc_llm.visualizer.think_server import ThinkVisualizerServer
 
 
 def _sample_trajectory_dict() -> dict:
@@ -334,7 +346,7 @@ def test_skip_existing_reuse_and_llm_upgrade_from_deterministic(tmp_path: Path):
 
     # Second deterministic pass with overwrite=False reuses without calling compiler again
     with patch(
-        "src.generate_think.dspy_think_synthesizer.compile_deterministic_reasoning_steps",
+        "rfc_llm.generate_think.dspy_think_synthesizer.compile_deterministic_reasoning_steps",
         side_effect=AssertionError("Should reuse existing deterministic artifact"),
     ):
         reused_path = generate_think_for_trajectory(traj_path, mode="deterministic", overwrite=False)
@@ -343,20 +355,31 @@ def test_skip_existing_reuse_and_llm_upgrade_from_deterministic(tmp_path: Path):
     # Explicit mode="llm" MUST upgrade an existing deterministic stub even with overwrite=False
     fake_steps = compile_deterministic_reasoning_steps(_sample_trajectory_dict())
     with patch(
-        "src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
+        "rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
         return_value=(fake_steps, "dspy_hindsight_llm"),
     ) as mock_llm:
-        upgraded_path = generate_think_for_trajectory(traj_path, mode="llm", overwrite=False)
+        upgraded_path = generate_think_for_trajectory(
+            traj_path,
+            model="openai/test-model",
+            mode="llm",
+            overwrite=False,
+        )
         assert mock_llm.call_count == 1
         upgraded_bundle = ThinkArtifactBundle.model_validate_json(upgraded_path.read_text(encoding="utf-8"))
         assert upgraded_bundle.synthesis_mode == "dspy_hindsight_llm"
+        assert upgraded_bundle.synthesis_model == "openai/test-model"
 
     # Subsequent mode="llm" with overwrite=False now reuses the LLM artifact
     with patch(
-        "src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
+        "rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
         side_effect=AssertionError("Should reuse existing LLM artifact"),
     ):
-        reused_llm = generate_think_for_trajectory(traj_path, mode="llm", overwrite=False)
+        reused_llm = generate_think_for_trajectory(
+            traj_path,
+            model="openai/test-model",
+            mode="llm",
+            overwrite=False,
+        )
         assert reused_llm == upgraded_path
 
 
@@ -588,7 +611,7 @@ def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
             raise RuntimeError("504 Gateway Timeout")
         return compile_deterministic_reasoning_steps(trajectory_data), "dspy_hindsight_llm"
 
-    with patch("src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
+    with patch("rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
         generated_pass1 = process_targets(
             target_paths=[run_dir],
             model="nous/deepseek/deepseek-v4-pro",
@@ -615,7 +638,7 @@ def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
     # Second invocation with default skip-existing reuses proto_ok & proto_flaky (0 new LLM calls)
     # and resolves proto_dead cleanly, pruning failed_jobs.json to [].
     dead_should_pass["ok"] = True
-    with patch("src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
+    with patch("rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
         generated_pass2 = process_targets(
             target_paths=[run_dir],
             model="nous/deepseek/deepseek-v4-pro",
@@ -648,3 +671,358 @@ def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
         if dpo_lines:
             assert dpo_lines[0]["chosen"][-1]["role"] == "assistant"
             assert dpo_lines[0]["rejected"][-1]["role"] == "assistant"
+
+
+def _sample_trajectory_with_rejected_ast() -> dict:
+    traj = _sample_trajectory_dict()
+    rejected = json.loads(json.dumps(traj["final_verified_output"]["final_ast"]))
+    # Remove key "k" from inputs to simulate the real roletran failure captured in rejected_ast
+    rejected["roles"][0]["inputs"] = ["ch"]
+    traj["stage5_preflight_gate"]["repair_attempts"][0]["rejected_ast"] = rejected
+    return traj
+
+
+def test_deterministic_json_target_reasoning_and_no_lisp_sexprs():
+    traj = _sample_trajectory_with_rejected_ast()
+    steps = compile_deterministic_reasoning_steps(traj, target_format="json")
+    assert isinstance(steps, SynthesizedReasoningSteps)
+    assert 'message_algebra: "basic"' in steps.step1_protocol_and_algebra
+    assert '{"name": "n", "sort": "text"}' in steps.step2_principals_and_variables
+    assert '["enc", "n", "k"]' in steps.step3_message_flow_and_terms
+    assert "unique_originating" in steps.step4_compiler_backtracking_and_invariants
+    assert "omitting `listeners`" in steps.step5_preskeleton_verdicts_and_goals
+    # Must reason natively in JSON-IR rather than raw Lisp S-expressions or CLI binary names
+    for forbidden_tok in ("(defprotocol", "(defrole", "(send ", "(enc ", "(defskeleton", "cpsa4roletran", "`cpsa4`"):
+        assert forbidden_tok not in steps.full_thinking_monologue
+
+
+def test_json_target_inplace_coexistence_with_scm_and_metadata_index(tmp_path: Path):
+    run_dir = tmp_path / "run_coexist"
+    rfc_dir = run_dir / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_with_rejected_ast(), indent=2), encoding="utf-8")
+    (rfc_dir / "test_proto.scm").write_text("(defprotocol test_proto basic)\n", encoding="utf-8")
+
+    index_path = run_dir / "metadata_index.json"
+    index_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "run_directory": str(run_dir.resolve()),
+                "metadata_json_files": [str(traj_path.resolve())],
+                "runs": [
+                    {
+                        "rfc_id": "RFC 9999",
+                        "protocol_name": "test_proto",
+                        "quality_tier": "GOLD",
+                        "metadata_json_file": str(traj_path.resolve()),
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Generate default .scm artifacts in-place
+    scm_files = process_run_directory(run_dir, mode="deterministic", min_tier="GOLD", target_format="scm")
+    assert scm_files == [(rfc_dir / "test_proto_think.json").resolve()]
+
+    # 2. Generate JSON-IR artifacts in-place (must NOT clobber .scm files)
+    json_files = process_run_directory(
+        run_dir,
+        mode="deterministic",
+        min_tier="GOLD",
+        target_format="json",
+        json_system_prompt_mode="schema",
+    )
+    assert json_files == [(rfc_dir / "test_proto_think_json.json").resolve()]
+
+    # Both sets of files coexist cleanly
+    assert (rfc_dir / "test_proto_think.json").exists()
+    assert (rfc_dir / "test_proto_think_json.json").exists()
+    assert (rfc_dir / "test_proto_spec.json").exists()
+    assert (rfc_dir / "test_proto_train.txt").exists()
+    assert (rfc_dir / "test_proto_json_train.txt").exists()
+    assert (rfc_dir / "test_proto_sft.jsonl").exists()
+    assert (rfc_dir / "test_proto_json_sft.jsonl").exists()
+    assert (run_dir / "sft_train.jsonl").exists()
+    assert (run_dir / "dpo_pairs.jsonl").exists()
+    assert (run_dir / "sft_train_json.jsonl").exists()
+    assert (run_dir / "dpo_pairs_json.jsonl").exists()
+
+    # Verify JSON bundle schema, assistant completion parses as pretty raw JSON (no fences), and DPO uses rejected_ast
+    json_bundle = ThinkArtifactBundle.model_validate_json(
+        (rfc_dir / "test_proto_think_json.json").read_text(encoding="utf-8")
+    )
+    assert json_bundle.target_format == "json"
+    assert json_bundle.json_system_prompt_mode == "schema"
+    assert json_bundle.target_json_file == "test_proto_spec.json"
+    assert "REQUIRED CPSAProtocolSpecification JSON SCHEMA" in json_bundle.sft_messages[0]["content"]
+
+    assistant_content = json_bundle.sft_messages[2]["content"]
+    assert assistant_content.startswith("<think>\n")
+    after_think = assistant_content.split("</think>", 1)[1].strip()
+    assert not after_think.startswith("```")
+    parsed_completion = json.loads(after_think)
+    assert parsed_completion["protocol_name"] == "test_proto"
+    assert parsed_completion["roles"][0]["inputs"] == ["ch", "k"]
+
+    assert len(json_bundle.dpo_contrastive_pairs) == 1
+    dpo_pair = json_bundle.dpo_contrastive_pairs[0]
+    assert dpo_pair.rejected_response.startswith(json_bundle.thinking_block)
+    rejected_after_think = dpo_pair.rejected_response.split("</think>", 1)[1].strip()
+    parsed_rejected = json.loads(rejected_after_think)
+    assert parsed_rejected["roles"][0]["inputs"] == ["ch"]
+
+    # Metadata index preserves both pointers independently
+    updated_index = json.loads(index_path.read_text(encoding="utf-8"))
+    assert updated_index["runs"][0]["think_json_file"] == str((rfc_dir / "test_proto_think.json").resolve())
+    assert updated_index["runs"][0]["think_json_ir_file"] == str((rfc_dir / "test_proto_think_json.json").resolve())
+
+
+def test_json_target_bundle_dir_uses_clean_names_and_prompt_modes(tmp_path: Path):
+    run_dir = tmp_path / "src_run"
+    rfc_dir = run_dir / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_with_rejected_ast(), indent=2), encoding="utf-8")
+    (rfc_dir / "test_proto.scm").write_text("(defprotocol test_proto basic)\n", encoding="utf-8")
+
+    # Pre-seed a .scm think file in source dir to ensure JSON bundle does NOT leak or reuse it
+    generate_think_for_trajectory(traj_path, mode="deterministic", target_format="scm")
+    assert (rfc_dir / "test_proto_think.json").exists()
+
+    bundle_dir = tmp_path / "json_bundle"
+    files = process_targets(
+        target_paths=[run_dir],
+        mode="deterministic",
+        min_tier="GOLD",
+        bundle_dir=bundle_dir,
+        target_format="json",
+        json_system_prompt_mode="compact",
+    )
+    expected_think = (bundle_dir / "rfc9999" / "test_proto_think.json").resolve()
+    assert files == [expected_think]
+    assert (bundle_dir / "sft_train.jsonl").exists()
+    assert (bundle_dir / "dpo_pairs.jsonl").exists()
+    assert (bundle_dir / "MANIFEST.csv").exists()
+    assert not (bundle_dir / "sft_train_json.jsonl").exists()
+
+    bundle = ThinkArtifactBundle.model_validate_json(expected_think.read_text(encoding="utf-8"))
+    assert bundle.target_format == "json"
+    assert bundle.json_system_prompt_mode == "compact"
+    assert "REQUIRED CPSAProtocolSpecification JSON SCHEMA" not in bundle.sft_messages[0]["content"]
+
+    with open(bundle_dir / "MANIFEST.csv", encoding="utf-8") as mf:
+        rows = list(csv.DictReader(mf))
+    assert rows[0]["target_format"] == "json"
+    assert rows[0]["spec_json_file"] == "test_proto_spec.json"
+    assert rows[0]["think_file"] == "test_proto_think.json"
+
+    # Switching json_system_prompt_mode from compact -> stage2 invalidates cache and regenerates
+    files_stage2 = process_targets(
+        target_paths=[run_dir],
+        mode="deterministic",
+        min_tier="GOLD",
+        bundle_dir=bundle_dir,
+        target_format="json",
+        json_system_prompt_mode="stage2",
+    )
+    assert files_stage2 == [expected_think]
+    bundle_stage2 = ThinkArtifactBundle.model_validate_json(expected_think.read_text(encoding="utf-8"))
+    assert bundle_stage2.json_system_prompt_mode == "stage2"
+    assert "ABSOLUTE 1-TO-1 VERBATIM SPECIFICATION GROUNDING MANDATE" in bundle_stage2.sft_messages[0]["content"]
+
+
+def test_json_target_llm_path_uses_json_prompt_template(tmp_path: Path):
+    rfc_dir = tmp_path / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_with_rejected_ast(), indent=2), encoding="utf-8")
+
+    captured_messages = {}
+
+    class _FakeMsg:
+        content = json.dumps(
+            compile_deterministic_reasoning_steps(_sample_trajectory_with_rejected_ast(), target_format="json").model_dump()
+        )
+        refusal = None
+        provider_specific_fields = None
+
+    class _FakeChoice:
+        message = _FakeMsg()
+        finish_reason = "stop"
+
+    class _FakeResp:
+        choices = [_FakeChoice()]
+        usage = {"prompt_tokens": 100, "completion_tokens": 200}
+
+    def _fake_completion(**kwargs):
+        captured_messages["messages"] = kwargs["messages"]
+        captured_messages["kwargs"] = kwargs
+        return _FakeResp()
+
+    with patch("rfc_llm.generate_think.dspy_think_synthesizer.litellm.completion", side_effect=_fake_completion):
+        out_path = generate_think_for_trajectory(
+            traj_path,
+            model="strata/unsloth-iq4_xs",
+            mode="llm",
+            target_format="json",
+        )
+
+    assert out_path == (rfc_dir / "test_proto_think_json.json").resolve()
+    assert "max_tokens" not in captured_messages["kwargs"]
+    sys_msg = captured_messages["messages"][0]["content"]
+    usr_msg = captured_messages["messages"][1]["content"]
+    assert "CPSAProtocolSpecification" in sys_msg
+    assert "Verified CPSAProtocolSpecification JSON IR:" in usr_msg
+    assert "Verified CPSA Scheme (.scm):" not in usr_msg
+    # Schema appended to JSON teacher system prompt must NOT contain contradictory .scm Lisp directives
+    assert "drafts literal CPSA S-expression traces" not in sys_msg
+    assert "omit deflistener" not in sys_msg
+    # Default JSON SFT system prompt mode must be compact (not 42KB schema)
+    bundle = ThinkArtifactBundle.model_validate_json(out_path.read_text(encoding="utf-8"))
+    assert bundle.json_system_prompt_mode == "compact"
+    assert bundle.spec_body_sha256 and len(bundle.spec_body_sha256) == 64
+
+
+def test_json_dpo_symmetric_normalization_and_deduplicated_schema(tmp_path: Path):
+    rfc_dir = tmp_path / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+    traj = _sample_trajectory_with_rejected_ast()
+    # Simulate historical trajectory schema drift: neither raw AST has auth_only_rationale or herald_options
+    traj["final_verified_output"]["final_ast"].pop("auth_only_rationale", None)
+    traj["stage5_preflight_gate"]["repair_attempts"][0]["rejected_ast"].pop("auth_only_rationale", None)
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(traj, indent=2), encoding="utf-8")
+
+    out_path = generate_think_for_trajectory(traj_path, mode="deterministic", target_format="json")
+    bundle = ThinkArtifactBundle.model_validate_json(out_path.read_text(encoding="utf-8"))
+    assert len(bundle.dpo_contrastive_pairs) == 1
+
+    chosen_json = bundle.sft_messages[2]["content"].split("</think>", 1)[1].strip()
+    rejected_json = bundle.dpo_contrastive_pairs[0].rejected_response.split("</think>", 1)[1].strip()
+    chosen_obj = json.loads(chosen_json)
+    rejected_obj = json.loads(rejected_json)
+
+    # Zero schema-key asymmetry between chosen and rejected DPO targets
+    assert set(chosen_obj.keys()) == set(rejected_obj.keys())
+    assert set(chosen_obj["roles"][0].keys()) == set(rejected_obj["roles"][0].keys())
+    for gatekeeper_key in ("auth_only_rationale", "ineligibility_reason", "is_verifiable_protocol"):
+        assert gatekeeper_key not in chosen_obj
+        assert gatekeeper_key not in rejected_obj
+    # Empty defaults stripped, explicit message_algebra & channel preserved, 100% Pydantic valid
+    assert chosen_obj["message_algebra"] == "basic"
+    assert chosen_obj["roles"][0]["trace"][0]["channel"] == "ch"
+    assert "listeners" not in chosen_obj["skeletons"][0]
+    assert CPSAProtocolSpecification.model_validate_json(chosen_json).protocol_name == "test_proto"
+    assert CPSAProtocolSpecification.model_validate_json(rejected_json).protocol_name == "test_proto"
+
+    # Deduplicated schema mode shrinks from ~42KB to <20KB (>50% reduction) via $defs.CPSATerm
+    raw_schema_len = len(json.dumps(CPSAProtocolSpecification.model_json_schema(), indent=2))
+    schema_prompt = build_json_sft_system_prompt("schema")
+    assert '"$ref": "#/$defs/CPSATerm"' in schema_prompt
+    assert len(schema_prompt) < 20000
+    assert len(schema_prompt) < int(0.55 * raw_schema_len)
+
+
+def test_herald_hygiene_and_herald_invariant_body_sha256():
+    # Clean model-chosen heralds are preserved untouched
+    assert _clean_herald_comment("TLS 1.3 Ephemeral Handshake", "RFC 8446", "tls13") == "TLS 1.3 Ephemeral Handshake"
+    # Dirty Stage-3 / Snowball repair logs are replaced with clean protocol titles
+    cleaned = _clean_herald_comment(
+        "Snowball repair. Changes: (1) Removed unconstrained data variable.",
+        rfc_title="3GPP TS 33.259 Key Establishment",
+        protocol_name="ts33259",
+    )
+    assert cleaned == "3GPP TS 33.259 Key Establishment Protocol Verification Suite"
+    assert "Snowball" not in cleaned
+
+    # SCM herald cleaner preserves (algebra diffie-hellman) while scrubbing repair text
+    dirty_scm = '(herald "Repair: fixed roletran inputs" (algebra diffie-hellman))\n(defprotocol p diffie-hellman)\n'
+    clean_scm = _clean_scm_herald_repair_logs(dirty_scm, rfc_title="RFC 9528 EDHOC", protocol_name="edhoc")
+    assert '(algebra diffie-hellman)' in clean_scm
+    assert "Repair:" not in clean_scm
+
+    # Herald-invariant SHA-256 matches regardless of herald string, but changes if algebra or body changes
+    scm_a = '(herald "Model A Title" (algebra diffie-hellman))\n(defprotocol p diffie-hellman (defrole r (vars (x rndx)) (trace (send (exp (gen) x)))))\n'
+    scm_b = '(herald "Completely Different Title" (algebra diffie-hellman))\n(defprotocol p diffie-hellman (defrole r (vars (x rndx)) (trace (send (exp (gen) x)))))\n'
+    scm_c = '(herald "Model A Title")\n(defprotocol p diffie-hellman (defrole r (vars (x rndx)) (trace (send (exp (gen) x)))))\n'
+    assert compute_spec_body_sha256(scm_a, "scm") == compute_spec_body_sha256(scm_b, "scm")
+    assert compute_spec_body_sha256(scm_a, "scm") != compute_spec_body_sha256(scm_c, "scm")
+
+    json_a = json.dumps({"protocol_name": "p", "herald_comment": "Title A", "message_algebra": "basic", "roles": []})
+    json_b = json.dumps({"protocol_name": "p", "herald_comment": "Title B", "message_algebra": "basic", "roles": []})
+    json_c = json.dumps({"protocol_name": "p", "herald_comment": "Title A", "message_algebra": "diffie-hellman", "roles": []})
+    assert compute_spec_body_sha256(json_a, "json") == compute_spec_body_sha256(json_b, "json")
+    assert compute_spec_body_sha256(json_a, "json") != compute_spec_body_sha256(json_c, "json")
+
+
+def test_dspy_module_thread_safe_and_json_hindsight_sanitizer():
+    orig_scm_doc = CPSAHindsightReasoningSignature.__doc__
+    orig_json_doc = CPSAHindsightJsonReasoningSignature.__doc__
+    _ = CPSAHindsightThinkModule(target_format="scm")
+    _ = CPSAHindsightThinkModule(target_format="json")
+    assert CPSAHindsightReasoningSignature.__doc__ == orig_scm_doc
+    assert CPSAHindsightJsonReasoningSignature.__doc__ == orig_json_doc
+
+    assert list(SynthesizedJsonReasoningSteps.model_fields.keys())[0] == "full_thinking_monologue"
+
+    leaked = "In the provided JSON IR, matching the target CPSAProtocolSpecification JSON, we inspect the target JSON."
+    cleaned = _sanitize_hindsight_leakage(leaked)
+    assert "provided JSON" not in cleaned
+    assert "target CPSAProtocolSpecification" not in cleaned
+    assert "target JSON" not in cleaned
+
+    rfc_style_slice = (
+        "Document-ID: 3GPP-33.203\n"
+        "Verbatim-Companion: 3gpp__verbatim.txt\n"
+        "Debloated-Companion: 3gpp__debloated.txt\n"
+        "Verbatim-SHA256: 0123456789abcdef\n"
+        "Source-Sections: N.2\n"
+        "Distiller-Model: nous/anthropic/claude-haiku-5.5\n"
+        "========================================================================\n"
+        "# RFC-Style Specification: IMS SIP Digest\n"
+    )
+    cleaned_slice = _clean_spec_slice(rfc_style_slice)
+    assert "Verbatim-SHA256" not in cleaned_slice
+    assert "Verbatim-Companion" not in cleaned_slice
+    assert cleaned_slice.startswith("# RFC-Style Specification:")
+
+
+def test_think_visualizer_surfaces_both_scm_and_json_artifacts(tmp_path: Path):
+    run_dir = tmp_path / "run_view"
+    rfc_dir = run_dir / "rfc9999"
+    rfc_dir.mkdir(parents=True)
+    traj_path = rfc_dir / "test_proto_trajectory.json"
+    traj_path.write_text(json.dumps(_sample_trajectory_with_rejected_ast(), indent=2), encoding="utf-8")
+    (rfc_dir / "test_proto.scm").write_text("(defprotocol test_proto basic)\n", encoding="utf-8")
+
+    process_run_directory(run_dir, mode="deterministic", min_tier="GOLD", target_format="scm")
+    process_run_directory(run_dir, mode="deterministic", min_tier="GOLD", target_format="json")
+
+    async def _run_check():
+        server = ThinkVisualizerServer(target_dirs=[run_dir])
+        async with TestClient(TestServer(server.app)) as client:
+            resp = await client.get("/api/think/items")
+            assert resp.status == 200
+            data = await resp.json()
+            items = data["items"]
+            assert len(items) == 2
+            formats = {it["target_format"]: it for it in items}
+            assert set(formats.keys()) == {"scm", "json"}
+            assert formats["scm"]["item_id"] != formats["json"]["item_id"]
+
+            detail_resp = await client.get(f"/api/think/item/{formats['json']['item_id']}")
+            assert detail_resp.status == 200
+            detail = await detail_resp.json()
+            assert detail["target_format"] == "json"
+            assert detail["target_json_filename"] == "test_proto_spec.json"
+            parsed = json.loads(detail["target_json_code"])
+            assert parsed["protocol_name"] == "test_proto"
+
+    asyncio.run(_run_check())
+

@@ -1,11 +1,3 @@
----
-# Phase 3: First-Principles Formal Reasoning (<think>) Synthesizer
-# Slugs: nous/<model>, strata/<model>, ollama/<model>, gemini/<model>, openai/<model>, anthropic/<model>
-model: nous/deepseek/deepseek-v4.1-flash-1017
-timeout: 3600
-max_tokens: 65536
-temperature: 0.2
----
 You are a formal methods specialist in cryptographic protocol verification using MITRE CPSA 4.4.9 (Cryptographic Protocol Shapes Analyzer).
 Your task is to synthesize an authentic, first-principles internal reasoning scratchpad (`<think>` monologue) and its 5 phase summaries showing how an expert reads a cryptographic protocol specification from scratch and derives a formally sound CPSA 4.4.9 Scheme (`.scm`) specification.
 

@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from aiohttp import web
 
-from src.pipeline_events import PipelineEventBus, GLOBAL_EVENT_BUS
-from src.visualizer.server import VisualizerServer, hydrate_tab_payload
+from rfc_llm.pipeline_events import PipelineEventBus, GLOBAL_EVENT_BUS
+from rfc_llm.visualizer.server import VisualizerServer, hydrate_tab_payload
 
 
 def test_sequential_tab_numbering_and_filtered_separation(tmp_path: Path):

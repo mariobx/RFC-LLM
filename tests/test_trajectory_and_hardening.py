@@ -1,4 +1,4 @@
-"""Hardening and edge-case tests for 60s process-group SIGKILL, malformed YAML frontmatter, S-expr splitting, artifact containment, and offline discovery."""
+"""Hardening and edge-case tests for process-group SIGKILL, prompt loader fallbacks, S-expr splitting, artifact containment, and offline discovery."""
 
 import asyncio
 import json
@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 from aiohttp import web
 import pytest
 
-from src.intermediate_representation.protocol_syntax_tree import (
+from rfc_llm.intermediate_representation.protocol_syntax_tree import (
     CPSAPreskeleton,
     CPSAProtocolRole,
     CPSAProtocolSpecification,
@@ -18,22 +18,21 @@ from src.intermediate_representation.protocol_syntax_tree import (
     CPSATraceEvent,
     CPSAVariableDeclaration,
 )
-from src.pipeline_events import GLOBAL_EVENT_BUS, PipelineEventBus
-from src.prompt_loader import (
+from rfc_llm.pipeline_events import GLOBAL_EVENT_BUS, PipelineEventBus
+from rfc_llm.prompt_loader import (
     PROMPT_APPLICABILITY_GATE,
-    load_prompt_spec,
-    parse_prompt_frontmatter,
+    load_prompt,
 )
-from src.system_config import SYSTEM_CONFIG
-from src.verification_engine.mitre_build_orchestrator import (
+from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.verification_engine.mitre_build_orchestrator import (
     CPSABuildError,
     _run_make_with_hard_timeout,
 )
-from src.verification_engine.trajectory_metadata_exporter import (
+from rfc_llm.verification_engine.trajectory_metadata_exporter import (
     split_top_level_sexprs,
     update_run_metadata_index,
 )
-from src.visualizer.server import VisualizerServer
+from rfc_llm.visualizer.server import VisualizerServer
 
 
 def test_hard_timeout_kills_entire_process_group_including_grandchild(tmp_path: Path):
@@ -66,33 +65,39 @@ def test_hard_timeout_kills_entire_process_group_including_grandchild(tmp_path: 
         os.kill(grandchild_pid, 0)
 
 
-def test_malformed_yaml_frontmatter_and_edge_cases(tmp_path: Path):
-    """Prompt loader degrades gracefully on invalid YAML, list frontmatter, bad scalar types, BOM, and empty body."""
-    bad_yaml_file = tmp_path / PROMPT_APPLICABILITY_GATE
-    bad_yaml_file.write_text("\ufeff---\nmodel: [unclosed_list\n---\nValid fallback body after bad YAML.", encoding="utf-8")
-    spec = load_prompt_spec(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
-    assert spec.body == "Valid fallback body after bad YAML."
-    assert spec.model
+def test_prompt_loader_edge_cases_and_stage_config_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Pure-Markdown prompt loader strips UTF-8 BOM, falls back on empty/missing known files, and raises on unknown files."""
+    prompt_file = tmp_path / PROMPT_APPLICABILITY_GATE
+    prompt_file.write_text("\ufeffValid custom prompt body.\n", encoding="utf-8")
+    assert load_prompt(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path) == "Valid custom prompt body."
 
-    bad_yaml_file.write_text("---\n- item1\n- item2\n---\n   \n", encoding="utf-8")
-    spec_empty = load_prompt_spec(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
-    assert "MITRE CPSA 4.4.9" in spec_empty.body
+    prompt_file.write_text("   \n\t  \n", encoding="utf-8")
+    assert "MITRE CPSA 4.4.9" in load_prompt(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
 
-    bad_yaml_file.write_text(
-        '---\nmodel: strata/unsloth-iq4_xs\ntimeout: "not_an_int"\ntemperature: "not_a_float"\n---\nCustom body.',
-        encoding="utf-8",
-    )
-    spec_scalars = load_prompt_spec(PROMPT_APPLICABILITY_GATE, prompts_dir=tmp_path)
-    assert spec_scalars.model == "strata/unsloth-iq4_xs"
-    assert spec_scalars.timeout == 900
-    assert spec_scalars.temperature is None
+    empty_dir = tmp_path / "empty_prompts"
+    empty_dir.mkdir()
+    assert "MITRE CPSA 4.4.9" in load_prompt(PROMPT_APPLICABILITY_GATE, prompts_dir=empty_dir)
 
     with pytest.raises(FileNotFoundError):
-        load_prompt_spec("99_nonexistent_prompt.md", prompts_dir=tmp_path)
+        load_prompt("99_nonexistent_prompt.md", prompts_dir=tmp_path)
 
-    meta, body = parse_prompt_frontmatter("Plain prompt without frontmatter.")
-    assert meta == {}
-    assert body == "Plain prompt without frontmatter."
+    # Non-positive timeout/max_tokens fall back to stage defaults and model default (None)
+    cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
+        "router",
+        model="strata/unsloth-iq4_xs",
+        timeout=0,
+        max_tokens=0,
+    )
+    assert cfg.model == "strata/unsloth-iq4_xs"
+    assert cfg.timeout == 900
+    assert cfg.max_tokens is None
+    assert cfg.temperature is None
+
+    # Unconfigured model fails fast with actionable ValueError
+    monkeypatch.delenv("RFC_LLM_MODEL", raising=False)
+    monkeypatch.setattr(SYSTEM_CONFIG, "RFC_LLM_MODEL", None)
+    with pytest.raises(ValueError, match="No LLM model configured"):
+        SYSTEM_CONFIG.resolve_stage_llm_config("router")
 
 
 def test_split_top_level_sexprs_ignores_parens_in_comments_and_strings():
@@ -258,7 +263,7 @@ def test_visualizer_artifact_endpoint_blocks_path_traversal_and_dotfiles(tmp_pat
 
 def test_parse_llm_json_unwraps_schema_properties_and_single_element_lists():
     """Verify `parse_llm_json` unwraps `{"properties": {...}}` schema-echo envelopes and `[{...}]` wrappers."""
-    from src.prompt_loader import parse_llm_json
+    from rfc_llm.prompt_loader import parse_llm_json
 
     wrapped_schema = json.dumps({
         "type": "object",
@@ -283,9 +288,9 @@ def test_parse_llm_json_unwraps_schema_properties_and_single_element_lists():
 
 def test_toc_parser_stops_at_unnumbered_back_matter_and_supports_large_tocs():
     """Verify TOC parser does not glue unnumbered Security/IANA/References onto the last section title."""
-    from src.document_ingestion.rfc_toc_parser import parse_table_of_contents
-    from src.document_ingestion.handshake_section_router import _heuristic_section_router
-    from src.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
+    from rfc_llm.document_ingestion.rfc_toc_parser import parse_table_of_contents
+    from rfc_llm.document_ingestion.handshake_section_router import _heuristic_section_router
+    from rfc_llm.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
 
     sample_rfc = (
         "Table of Contents\n\n"
@@ -326,7 +331,7 @@ def test_toc_parser_stops_at_unnumbered_back_matter_and_supports_large_tocs():
 
 def test_stage2_bailout_and_cryptographic_primitive_check():
     """Verify `CPSAProtocolSpecification` supports `is_verifiable_protocol=False` bailout and detects missing crypto."""
-    from src.intermediate_representation.protocol_syntax_tree import (
+    from rfc_llm.intermediate_representation.protocol_syntax_tree import (
         CPSAProtocolRole,
         CPSAProtocolSpecification,
         CPSASortEnum,
@@ -383,9 +388,9 @@ def test_stage2_bailout_and_cryptographic_primitive_check():
 
 def test_sanitize_protocol_stem_and_ast_hash_ignores_herald_comment():
     """Verify `/` and parens in `protocol_name` are sanitized (`RFC 2636`) and `_compute_ast_hash` ignores `herald_comment`."""
-    from src.code_generation.cpsa_scheme_emitter import sanitize_protocol_stem
-    from src.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
-    from src.main_pipeline_orchestrator import _compute_ast_hash
+    from rfc_llm.code_generation.cpsa_scheme_emitter import sanitize_protocol_stem
+    from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
+    from rfc_llm.main_pipeline_orchestrator import _compute_ast_hash
 
     stem = sanitize_protocol_stem("Wireless Device Configuration (OTASP/OTAPA) via ACAP")
     assert "/" not in stem
@@ -411,7 +416,7 @@ def test_ensure_three_pov_skeletons_replaces_preseeded_multistrand_and_adds_secr
     """Verify `ensure_three_point_of_view_skeletons` replaces pre-seeded multi-strand root skeletons (`RFC 7469`)
     with 1-strand pure POVs and adds `(neq secret other_var)` in secrecy skeletons (`RFC 5197` / `RFC 2138`).
     """
-    from src.intermediate_representation.protocol_syntax_tree import (
+    from rfc_llm.intermediate_representation.protocol_syntax_tree import (
         CPSAPreskeleton,
         CPSAProtocolRole,
         CPSAProtocolSpecification,
@@ -420,7 +425,7 @@ def test_ensure_three_pov_skeletons_replaces_preseeded_multistrand_and_adds_secr
         CPSATraceEvent,
         CPSAVariableDeclaration,
     )
-    from src.semantic_extraction.constrained_protocol_extractor import (
+    from rfc_llm.semantic_extraction.constrained_protocol_extractor import (
         ensure_three_point_of_view_skeletons,
     )
 
@@ -493,7 +498,7 @@ def test_quality_assessment_catches_self_reflection_and_preseeded_strands(tmp_pa
     - Grade unilateral server-authenticated KEX (`RFC 5656`) as `GOLD` with `UNILATERAL_AUTHENTICATED` and `SECRECY_PROVED`
     - Detect Lowe MITM principal disagreement (`b` vs `b-0`), same-role reflection, and secrecy leaks in `security_findings`, capping leaked listeners below GOLD (to `SILVER` while keeping SFT positive routing enabled).
     """
-    from src.verification_engine.trajectory_metadata_exporter import (
+    from rfc_llm.verification_engine.trajectory_metadata_exporter import (
         analyze_shapes_txt,
         compute_quality_assessment,
         compute_security_findings,
@@ -574,7 +579,7 @@ def test_quality_assessment_catches_self_reflection_and_preseeded_strands(tmp_pa
 
 def test_prune_keep_ineligible_only(tmp_path: Path):
     """Verify `PipelineMetricsCSVLogger.prune_keep_ineligible_only` deletes all rows EXCEPT `is_eligible=False`."""
-    from src.logging_config import PipelineMetricsCSVLogger
+    from rfc_llm.logging_config import PipelineMetricsCSVLogger
 
     csv_path = tmp_path / "pipeline_runs.csv"
     logger = PipelineMetricsCSVLogger(csv_path=csv_path)
@@ -597,7 +602,7 @@ def test_seed_from_source_and_67_column_security_findings_csv(tmp_path: Path):
     """Verify `seed_from_source` copies rows from an older run without mutating the source CSV,
     and `log_run` records all 17 CPSA 4.4.9 `security_findings` columns plus `Eligible: <rationale>`.
     """
-    from src.logging_config import PipelineMetricsCSVLogger
+    from rfc_llm.logging_config import PipelineMetricsCSVLogger
 
     assert len(PipelineMetricsCSVLogger.CSV_HEADER) == 67
 
@@ -662,23 +667,23 @@ def test_seed_from_source_and_67_column_security_findings_csv(tmp_path: Path):
     assert rfc5246_row["error_message"].startswith("Eligible: ")
 
 
-def test_cli_rejects_csv_prune_or_skip_flags_without_csv_source(monkeypatch):
+def test_cli_rejects_csv_prune_or_skip_flags_without_csv_source():
     """Verify `--keep-ineligible`, `--skip-completed`, and `--retry-failed` fail fast if `--csv` is omitted."""
-    import sys
-    from src.pipeline import main
+    from typer.testing import CliRunner
+    from rfc_llm.cli.app import app
 
+    runner = CliRunner()
     for flag in ("--keep-ineligible", "--skip-completed", "--retry-failed"):
-        monkeypatch.setattr(sys, "argv", ["rfc-llm", "refrences/all_RFCs/", flag])
-        with pytest.raises(SystemExit) as exc_info:
-            main()
-        assert exc_info.value.code == 2
+        result = runner.invoke(app, ["cpsa", "refrences/all_RFCs/", flag])
+        assert result.exit_code == 2
+        assert "--csv" in result.output
 
 
 def test_compact_diagnostic_headline_strips_snowball_autopsy_and_csv_api_works(tmp_path: Path):
     """Verify `_compact_diagnostic_headline` strips the multi-line Snowball Autopsy block and `/api/csv` serves 67-column analytics."""
-    from src.logging_config import PipelineMetricsCSVLogger
-    from src.main_pipeline_orchestrator import _compact_diagnostic_headline
-    from src.visualizer.server import VisualizerServer, hydrate_tab_payload
+    from rfc_llm.logging_config import PipelineMetricsCSVLogger
+    from rfc_llm.main_pipeline_orchestrator import _compact_diagnostic_headline
+    from rfc_llm.visualizer.server import VisualizerServer, hydrate_tab_payload
 
     full_diag = (
         "MITRE CPSA compilation timed out after 15 seconds (state-space explosion).\n"
@@ -724,7 +729,7 @@ def test_compact_diagnostic_headline_strips_snowball_autopsy_and_csv_api_works(t
 
 def test_section_router_normalizes_hash_prefixes_and_section_labels():
     """Verify `_match_valid_toc_id` and `normalize_section_id_token` normalize `#7.1.1` (RFC 6143), `Section 3.2.`, and `Appendix A`."""
-    from src.document_ingestion.handshake_section_router import (
+    from rfc_llm.document_ingestion.handshake_section_router import (
         SectionRoutingDecision,
         _match_valid_toc_id,
         normalize_section_id_token,
@@ -750,7 +755,7 @@ def test_verbatim_slicer_handles_hex_titles_parent_fallback_and_short_unnumbered
     """Verify `slice_verbatim_sections` slices `6.7.2.  0x0002 - AUTHENTICATION_TYPE` (RFC 7868),
     falls back to parent `6.7` if a leaf subsection is missing, and handles short unnumbered RFCs (RFC 3268).
     """
-    from src.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
+    from rfc_llm.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
 
     rfc7868_excerpt = (
         "Table of Contents\n\n"
@@ -792,21 +797,23 @@ def test_verbatim_slicer_handles_hex_titles_parent_fallback_and_short_unnumbered
 
 
 def test_temperature_forwarding_on_cycle_detected_and_default_omission():
-    """Verify `SYSTEM_CONFIG.get_llm_kwargs` omits `temperature` when `None` and forwards `temperature` when set."""
-    from src.prompt_loader import PROMPT_COMPILER_REPAIR, PROMPT_PROTOCOL_EXTRACTION, load_prompt_spec
+    """Verify stage defaults and `SYSTEM_CONFIG.get_llm_kwargs` omit `temperature`/`max_tokens` when `None` and forward them when set."""
+    ext_cfg = SYSTEM_CONFIG.resolve_stage_llm_config("extract", model="openai/test-model")
+    rep_cfg = SYSTEM_CONFIG.resolve_stage_llm_config("repair", model="openai/test-model")
+    assert ext_cfg.timeout == 3600
+    assert rep_cfg.timeout == 3600
+    assert ext_cfg.temperature is None
+    assert rep_cfg.temperature is None
+    assert ext_cfg.max_tokens is None
+    assert rep_cfg.max_tokens is None
 
-    ext_spec = load_prompt_spec(PROMPT_PROTOCOL_EXTRACTION)
-    rep_spec = load_prompt_spec(PROMPT_COMPILER_REPAIR)
-    assert ext_spec.timeout == 3600
-    assert rep_spec.timeout == 3600
-    assert ext_spec.temperature is None
-    assert rep_spec.temperature is None
-
-    kwargs_default = SYSTEM_CONFIG.get_llm_kwargs("strata/unsloth-iq4_xs", temperature=None, max_tokens=65536)
+    kwargs_default = SYSTEM_CONFIG.get_llm_kwargs("strata/unsloth-iq4_xs", temperature=None, max_tokens=None)
     assert "temperature" not in kwargs_default
+    assert "max_tokens" not in kwargs_default
 
     kwargs_cycle = SYSTEM_CONFIG.get_llm_kwargs("nous/anthropic/claude-haiku-5.5", temperature=0.5, max_tokens=65536)
     assert kwargs_cycle["temperature"] == 0.5
+    assert kwargs_cycle["max_tokens"] == 65536
 
 
 def test_cpsa_toolchain_preflight_verification(monkeypatch, tmp_path: Path):
@@ -826,8 +833,8 @@ def test_cpsa_toolchain_preflight_verification(monkeypatch, tmp_path: Path):
 
 def test_deterministic_ast_prenormalizer_quotes_tags_infers_names_and_inputs(tmp_path: Path):
     """Verify integer constants, undeclared string tags, implied ltk/pubk names, and roletran inputs auto-normalize."""
-    from src.code_generation.cpsa_scheme_emitter import emit_cpsa_scheme
-    from src.verification_engine.roletran_executability_gate import verify_role_executability
+    from rfc_llm.code_generation.cpsa_scheme_emitter import emit_cpsa_scheme
+    from rfc_llm.verification_engine.roletran_executability_gate import verify_role_executability
 
     spec = CPSAProtocolSpecification(
         protocol_name="sake_like_proto",
@@ -891,7 +898,7 @@ def test_deterministic_ast_prenormalizer_quotes_tags_infers_names_and_inputs(tmp
 
 def test_compute_ast_hash_ignores_role_comment_and_descriptions():
     """Verify `_compute_ast_hash` produces identical hashes when only role.comment or variable/event descriptions differ."""
-    from src.main_pipeline_orchestrator import _compute_ast_hash
+    from rfc_llm.main_pipeline_orchestrator import _compute_ast_hash
 
     spec_a = CPSAProtocolSpecification(
         protocol_name="ping_pong_proto",
@@ -922,10 +929,10 @@ def test_compute_ast_hash_ignores_role_comment_and_descriptions():
 
 def test_hyphenated_headings_bare_appendices_and_legacy_rfc_header():
     """Verify RFC 3007 hyphenated headings, RFC 3957 bare appendices, and pre-RFC-2223 title extraction."""
-    from src.document_ingestion.handshake_section_router import _heuristic_section_router
-    from src.document_ingestion.rfc_header_filter import filter_rfc_header
-    from src.document_ingestion.rfc_toc_parser import parse_table_of_contents
-    from src.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
+    from rfc_llm.document_ingestion.handshake_section_router import _heuristic_section_router
+    from rfc_llm.document_ingestion.rfc_header_filter import filter_rfc_header
+    from rfc_llm.document_ingestion.rfc_toc_parser import parse_table_of_contents
+    from rfc_llm.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
 
     # 1. RFC 3007 style hyphenated body headings + Full Copyright Statement
     rfc3007_text = (
@@ -968,7 +975,7 @@ def test_hyphenated_headings_bare_appendices_and_legacy_rfc_header():
 
 def test_multi_deflistener_telemetry_and_dangling_response_quality_cap(tmp_path: Path):
     """Verify multi-deflistener secrets extraction (`RFC 3957`) and dangling response cap (`RFC 3971`)."""
-    from src.verification_engine.trajectory_metadata_exporter import (
+    from rfc_llm.verification_engine.trajectory_metadata_exporter import (
         analyze_shapes_txt,
         compute_quality_assessment,
         compute_security_findings,
@@ -1069,7 +1076,7 @@ def test_multi_deflistener_telemetry_and_dangling_response_quality_cap(tmp_path:
 
 def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
     """Verify High/Low-Confidence leak triage, `assumptions` extraction, `AUTH_ONLY_NO_SECRET`, and GOLD cap."""
-    from src.verification_engine.trajectory_metadata_exporter import (
+    from rfc_llm.verification_engine.trajectory_metadata_exporter import (
         analyze_shapes_txt,
         compute_quality_assessment,
         compute_security_findings,

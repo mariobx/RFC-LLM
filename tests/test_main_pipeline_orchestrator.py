@@ -4,11 +4,11 @@ import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-from src.system_config import SYSTEM_CONFIG
-from src.main_pipeline_orchestrator import run_rfc_translation_pipeline
-from src.document_ingestion.protocol_applicability_gate import ProtocolApplicabilityReport
-from src.intermediate_representation.algebraic_sorts import CPSASortEnum
-from src.intermediate_representation.protocol_syntax_tree import (
+from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.main_pipeline_orchestrator import run_rfc_translation_pipeline
+from rfc_llm.document_ingestion.protocol_applicability_gate import ProtocolApplicabilityReport
+from rfc_llm.intermediate_representation.algebraic_sorts import CPSASortEnum
+from rfc_llm.intermediate_representation.protocol_syntax_tree import (
     CPSAVariableDeclaration,
     CPSATraceEvent,
     CPSAProtocolRole,
@@ -119,9 +119,9 @@ def test_pipeline_e2e_successful_synthesis_and_build(tmp_path: Path, mock_valid_
         rationale="Clear cryptographic authentication handshake.",
     )
 
-    with patch("src.main_pipeline_orchestrator.evaluate_protocol_applicability", return_value=mock_app_report), \
-         patch("src.main_pipeline_orchestrator.route_handshake_sections", return_value=["2"]), \
-         patch("src.main_pipeline_orchestrator.extract_protocol_specification", return_value=mock_valid_spec):
+    with patch("rfc_llm.main_pipeline_orchestrator.evaluate_protocol_applicability", return_value=mock_app_report), \
+         patch("rfc_llm.main_pipeline_orchestrator.route_handshake_sections", return_value=["2"]), \
+         patch("rfc_llm.main_pipeline_orchestrator.extract_protocol_specification", return_value=mock_valid_spec):
 
         summary = run_rfc_translation_pipeline(
             rfc_file_path=rfc_source,
@@ -187,9 +187,9 @@ def test_pipeline_resumes_from_mid_rfc_stage2_checkpoint(tmp_path: Path, mock_va
     )
     (rfc_out / "initial_ast.json").write_text(mock_valid_spec.model_dump_json(indent=2), encoding="utf-8")
 
-    with patch("src.main_pipeline_orchestrator.evaluate_protocol_applicability", side_effect=AssertionError("Stage 1c should be skipped on checkpoint resume")), \
-         patch("src.main_pipeline_orchestrator.route_handshake_sections", side_effect=AssertionError("Stage 1d should be skipped on checkpoint resume")), \
-         patch("src.main_pipeline_orchestrator.extract_protocol_specification", side_effect=AssertionError("Stage 2 should be skipped on checkpoint resume")):
+    with patch("rfc_llm.main_pipeline_orchestrator.evaluate_protocol_applicability", side_effect=AssertionError("Stage 1c should be skipped on checkpoint resume")), \
+         patch("rfc_llm.main_pipeline_orchestrator.route_handshake_sections", side_effect=AssertionError("Stage 1d should be skipped on checkpoint resume")), \
+         patch("rfc_llm.main_pipeline_orchestrator.extract_protocol_specification", side_effect=AssertionError("Stage 2 should be skipped on checkpoint resume")):
 
         summary = run_rfc_translation_pipeline(
             rfc_file_path=rfc_source,

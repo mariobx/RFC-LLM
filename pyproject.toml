@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rfc-llm"
+version = "0.2.0"
+description = "Automated cryptographic protocol formalization into MITRE CPSA 4.4.9 and reasoning-trace distillation"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "litellm>=1.106.4",
+    "pydantic>=2.14.1",
+    "pydantic-settings>=2.15.0",
+    "python-dotenv>=1.2.4",
+    "json-repair>=0.63.4",
+    "dspy>=3.4.1",
+    "typer>=0.15.0",
+    "aiohttp>=3.14.3",
+    "numpy>=2.5.4",
+    "flashrank>=0.2.10",
+    "pymupdf>=2.0.0",
+    "backoff>=2.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[project.scripts]
+rfc-llm = "rfc_llm.cli.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rfc_llm"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-v"

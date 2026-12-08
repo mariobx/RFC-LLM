@@ -1,0 +1,51 @@
+"""Phase 3 Hindsight Reasoning (<think>) Synthesizer Package."""
+
+from rfc_llm.generate_think.dspy_think_synthesizer import (
+    CPSAHindsightJsonReasoningSignature,
+    CPSAHindsightReasoningSignature,
+    CPSAHindsightThinkModule,
+    build_json_sft_system_prompt,
+    compile_deterministic_reasoning_steps,
+    compute_spec_body_sha256,
+    discover_trajectories,
+    generate_think_for_trajectory,
+    get_last_failed_jobs,
+    get_think_cost_summary,
+    materialize_protocol_bundle,
+    process_run_directory,
+    process_targets,
+    record_think_llm_usage,
+    reset_think_cost_ledger,
+    synthesize_reasoning_steps_via_dspy_or_llm,
+    update_metadata_index_with_think_file,
+)
+from rfc_llm.generate_think.think_schema import (
+    DPOContrastivePair,
+    SynthesizedJsonReasoningSteps,
+    SynthesizedReasoningSteps,
+    ThinkArtifactBundle,
+)
+
+__all__ = [
+    "DPOContrastivePair",
+    "SynthesizedJsonReasoningSteps",
+    "SynthesizedReasoningSteps",
+    "ThinkArtifactBundle",
+    "CPSAHindsightReasoningSignature",
+    "CPSAHindsightJsonReasoningSignature",
+    "CPSAHindsightThinkModule",
+    "build_json_sft_system_prompt",
+    "compile_deterministic_reasoning_steps",
+    "compute_spec_body_sha256",
+    "discover_trajectories",
+    "generate_think_for_trajectory",
+    "get_last_failed_jobs",
+    "get_think_cost_summary",
+    "materialize_protocol_bundle",
+    "process_run_directory",
+    "process_targets",
+    "record_think_llm_usage",
+    "reset_think_cost_ledger",
+    "synthesize_reasoning_steps_via_dspy_or_llm",
+    "update_metadata_index_with_think_file",
+]

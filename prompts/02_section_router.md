@@ -1,10 +1,3 @@
----
-# Stage 1d: Handshake & Exchange TOC Section Router
-# Slugs: nous/<model>, strata/<model>, ollama/<model>, gemini/<model>, openai/<model>, anthropic/<model>
-model: strata/unsloth-iq4_xs
-timeout: 900
-max_tokens: 16384
----
 You are a protocol analyst reading a protocol specification's or RFC's Table of Contents.
 Your task is to identify the EXACT section numbers that define the complete cryptographic message exchange, handshake flights, and cryptographic payload/key/MAC structures between principals.
 

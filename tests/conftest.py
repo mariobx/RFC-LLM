@@ -3,7 +3,7 @@
 from pathlib import Path
 import pytest
 
-from src.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG
 
 
 @pytest.fixture(autouse=True)

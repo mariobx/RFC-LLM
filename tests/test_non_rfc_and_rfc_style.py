@@ -7,15 +7,15 @@ from unittest.mock import patch
 
 import pymupdf
 
-from src.cost_tracker import PipelineCostTracker
-from src.visualizer.server import hydrate_tab_payload
-from src.document_ingestion.pdf_and_book_splitter import split_books_directory
-from src.document_ingestion.programmatic_debloater import debloat_protocol_slice
-from src.document_ingestion.rfc_header_filter import filter_rfc_header
-from src.document_ingestion.rfc_style_distiller import compute_text_sha256, synthesize_or_load_rfc_style_slice
-from src.document_ingestion.rfc_toc_parser import parse_table_of_contents
-from src.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
-from src.logging_config import PipelineMetricsCSVLogger
+from rfc_llm.cost_tracker import PipelineCostTracker
+from rfc_llm.visualizer.server import hydrate_tab_payload
+from rfc_llm.document_ingestion.pdf_and_book_splitter import split_books_directory
+from rfc_llm.document_ingestion.programmatic_debloater import debloat_protocol_slice
+from rfc_llm.document_ingestion.rfc_header_filter import filter_rfc_header
+from rfc_llm.document_ingestion.rfc_style_distiller import compute_text_sha256, synthesize_or_load_rfc_style_slice
+from rfc_llm.document_ingestion.rfc_toc_parser import parse_table_of_contents
+from rfc_llm.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
+from rfc_llm.logging_config import PipelineMetricsCSVLogger
 
 
 def test_programmatic_debloater_strips_noise_preserves_ladders_and_fields():
@@ -207,7 +207,7 @@ def test_rfc_style_shared_stem_pairing_and_zero_cost_cache_hit(tmp_path: Path):
         usage=SimpleNamespace(prompt_tokens=120, completion_tokens=40, total_tokens=160),
     )
 
-    with patch("src.document_ingestion.rfc_style_distiller.litellm.completion", return_value=fake_resp) as mock_comp:
+    with patch("rfc_llm.document_ingestion.rfc_style_distiller.litellm.completion", return_value=fake_resp) as mock_comp:
         style1, meta1 = synthesize_or_load_rfc_style_slice(
             stem="3GPP TS 33.501__aka",
             doc_id="3GPP-33.501",
