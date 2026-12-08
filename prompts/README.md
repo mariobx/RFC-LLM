@@ -1,42 +1,30 @@
-# RFC-LLM Customizable Prompt Templates & Model Routing (`prompts/`)
+# Prompt Templates (`prompts/`)
 
-This directory contains the externalized system prompts **and per-stage LLM routing configuration** driving every LLM step of the RFC-to-CPSA synthesis and Phase 3 `<think>` generation pipelines.
+This directory holds the 10 system prompt templates that drive every LLM step in `rfc-llm`. Each file (`00_book_protocol_splitter.md` through `09_think_token_synthesizer_json.md`) contains plain Markdown instruction text only, with no metadata headers, model slugs, token caps, or timeouts inside these files.
 
-Each `.md` file starts with a YAML frontmatter block defining its `model`, HTTP `timeout` (seconds), and `temperature`. Environment configuration in `.env` (template: [`.env.example`](../.env.example)) holds **only** API credentials (`GEMINI_API_KEY`, `NOUS_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and base endpoint URLs (`NOUS_API_BASE`, `OLLAMA_API_BASE`, `STRATA_API_BASE`).
+Runtime LLM parameters (model slugs, `max_tokens`, and HTTP timeouts) are controlled strictly through CLI flags on `rfc-llm` or the optional `RFC_LLM_MODEL` fallback in `.env`. See [docs/CLI_AND_OPERATIONS.md](../docs/CLI_AND_OPERATIONS.md) for the full flag precedence rules and provider prefixes.
 
-```markdown
----
-model: strata/unsloth-iq4_xs
-timeout: 180
-temperature: 0.0
----
-You are a formal methods expert...
-```
+## Prompt Catalog and Pipeline Mapping
 
----
+| Prompt File | Pipeline Stage | Calling Module | CLI Flag Group | Default Timeout / Temp | Uses CPSA KB? |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| [00_book_protocol_splitter.md](00_book_protocol_splitter.md) | Stage 1s: Standards Book Splitter (`--llm-split`) | [pdf_and_book_splitter.py](../src/rfc_llm/document_ingestion/pdf_and_book_splitter.py) | `rfc-llm split` (`--model` / `-m`, `--max-tokens`, `--timeout`) | `600s` / `0.0` | No |
+| [01_applicability_gate.md](01_applicability_gate.md) | Stage 1c: Protocol Applicability Gate | [protocol_applicability_gate.py](../src/rfc_llm/document_ingestion/protocol_applicability_gate.py) | `--router-model`, `--router-max-tokens`, `--router-timeout` | `900s` / provider default | No |
+| [02_section_router.md](02_section_router.md) | Stage 1d: Handshake Section Router | [handshake_section_router.py](../src/rfc_llm/document_ingestion/handshake_section_router.py) | `--router-model`, `--router-max-tokens`, `--router-timeout` | `900s` / provider default | No |
+| [03_protocol_extraction.md](03_protocol_extraction.md) | Stage 2: JSON CPSA Generation (and `--json-system-prompt stage2`) | [constrained_protocol_extractor.py](../src/rfc_llm/semantic_extraction/constrained_protocol_extractor.py), [dataset_builder.py](../src/rfc_llm/generate_think/dataset_builder.py) | `--extract-model`, `--extract-max-tokens`, `--extract-timeout` (and `--extraction-*` aliases) | `3600s` / provider default | Yes (Pinned header + KB) |
+| [04_schema_self_correction.md](04_schema_self_correction.md) | Stage 2 Retry: Single Shot Schema Correction | [constrained_protocol_extractor.py](../src/rfc_llm/semantic_extraction/constrained_protocol_extractor.py) | `--extract-model`, `--extract-max-tokens`, `--extract-timeout` (and `--extraction-*` aliases) | `3600s` / provider default | Via Stage 2 context |
+| [05_rag_query_formulation.md](05_rag_query_formulation.md) | Stage 5 and 6: Agentic CPSA KB Searcher and Query Fallback | [rag_retriever_client.py](../src/rfc_llm/rag_retriever_client.py), [compiler_diagnostic_repair.py](../src/rfc_llm/verification_engine/compiler_diagnostic_repair.py) | `--query-model`, `--query-max-tokens`, `--query-timeout` | `900s` / `0.0` | Yes (Tool loop over `refrences/cpsa_kb/`) |
+| [06_compiler_repair.md](06_compiler_repair.md) | Stage 5 and 6: Self Healing Compiler Repair | [compiler_diagnostic_repair.py](../src/rfc_llm/verification_engine/compiler_diagnostic_repair.py) | `--repair-model`, `--repair-max-tokens`, `--repair-timeout` | `3600s` / provider default | Yes (Consumes KB diagnosis) |
+| [07_think_token_synthesizer.md](07_think_token_synthesizer.md) | Phase 3: `<think>` Synthesizer (`.scm` target) | [llm_synthesizer.py](../src/rfc_llm/generate_think/llm_synthesizer.py) (via [dspy_think_synthesizer.py](../src/rfc_llm/generate_think/dspy_think_synthesizer.py)) | `rfc-llm think` (`--model` / `-m`, `--max-tokens`, `--timeout`) | `3600s` / `0.2` | Trajectory backed |
+| [08_rfc_style_distiller.md](08_rfc_style_distiller.md) | Stage 1f: Paired RFC Style Distiller (`--rfc-style`) | [rfc_style_distiller.py](../src/rfc_llm/document_ingestion/rfc_style_distiller.py) | `--distill-model`, `--distill-max-tokens`, `--distill-timeout` | `1800s` / `0.0` | No |
+| [09_think_token_synthesizer_json.md](09_think_token_synthesizer_json.md) | Phase 3: `<think>` Synthesizer (`--target-format json`) | [llm_synthesizer.py](../src/rfc_llm/generate_think/llm_synthesizer.py) (via [dspy_think_synthesizer.py](../src/rfc_llm/generate_think/dspy_think_synthesizer.py)) | `rfc-llm think` (`--model` / `-m`, `--max-tokens`, `--timeout`) | `3600s` / `0.2` | Trajectory backed |
 
-## Prompt Catalog & Pipeline Mapping
+## Dynamic Loading and Schema Handling
 
-| Prompt File | Pipeline Stage | Calling Module | Default Timeout / Temp | Supported Provider Prefixes | Uses RAG? |
-|---|---|---|---|---|---|
-| [`00_book_protocol_splitter.md`](00_book_protocol_splitter.md) | **Stage 1s**: Multi-Protocol Book Splitter (`--llm-split`) | [`src/document_ingestion/pdf_and_book_splitter.py`](../src/document_ingestion/pdf_and_book_splitter.py) | `900s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | No |
-| [`01_applicability_gate.md`](01_applicability_gate.md) | **Stage 1c**: Document Intake (Applicability Gate) | [`src/document_ingestion/protocol_applicability_gate.py`](../src/document_ingestion/protocol_applicability_gate.py) | `180s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | No |
-| [`02_section_router.md`](02_section_router.md) | **Stage 1d**: Document Intake (Handshake Section Router) | [`src/document_ingestion/handshake_section_router.py`](../src/document_ingestion/handshake_section_router.py) | `180s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | No |
-| [`03_protocol_extraction.md`](03_protocol_extraction.md) | **Stage 2**: JSON CPSA Generation | [`src/semantic_extraction/constrained_protocol_extractor.py`](../src/semantic_extraction/constrained_protocol_extractor.py) | `180s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | **Yes** (Hybrid RRF) |
-| [`04_schema_self_correction.md`](04_schema_self_correction.md) | **Stage 2 (Retry)**: 1-Shot Schema & Grammar Self-Correction | [`src/semantic_extraction/constrained_protocol_extractor.py`](../src/semantic_extraction/constrained_protocol_extractor.py) | `180s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | Via Stage 2 context |
-| [`05_rag_query_formulation.md`](05_rag_query_formulation.md) | **Stage 5 & 6**: Self-Healing Loop (RAG Query Formulation) | [`src/verification_engine/compiler_diagnostic_repair.py`](../src/verification_engine/compiler_diagnostic_repair.py) | `15s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | **Yes** (Formulates query) |
-| [`06_compiler_repair.md`](06_compiler_repair.md) | **Stage 5 & 6**: Self-Healing Loop (Compiler Diagnostic Repair) | [`src/verification_engine/compiler_diagnostic_repair.py`](../src/verification_engine/compiler_diagnostic_repair.py) | `180s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | **Yes** (Consumes chunks) |
-| [`07_think_token_synthesizer.md`](07_think_token_synthesizer.md) | **Phase 3**: Hindsight Reasoning (`<think>`) Synthesizer (`.scm` target) | [`src/generate_think/dspy_think_synthesizer.py`](../src/generate_think/dspy_think_synthesizer.py) | `180s` / `0.2` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | Trajectory-backed |
-| [`08_rfc_style_distiller.md`](08_rfc_style_distiller.md) | **Stage 1f**: Lossless RFC-Style Protocol Distiller (`--rfc-style`) | [`src/document_ingestion/rfc_style_distiller.py`](../src/document_ingestion/rfc_style_distiller.py) | `1800s` / `0.0` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | No |
-| [`09_think_token_synthesizer_json.md`](09_think_token_synthesizer_json.md) | **Phase 3 (JSON IR)**: Hindsight Reasoning (`<think>`) Synthesizer (`--target-format json`) | [`src/generate_think/dspy_think_synthesizer.py`](../src/generate_think/dspy_think_synthesizer.py) | `3600s` / `0.2` | `nous/`, `strata/`, `ollama/`, `gemini/`, `openai/`, `anthropic/` | Trajectory-backed |
+[src/rfc_llm/prompt_loader.py](../src/rfc_llm/prompt_loader.py) reads the target `.md` file from disk on every LLM invocation rather than caching prompts at process startup.
 
----
-
-## Architecture & Live Hot-Reload Guarantees
-
-Prompts and frontmatter metadata are loaded dynamically on every invocation via [`src/prompt_loader.py`](../src/prompt_loader.py):
-1. **Zero-Restart Live Hot-Reload**: Editing `model:`, `timeout:`, `temperature:`, or prompt instructions in any `prompts/*.md` file takes effect on the **next LLM call**—even mid-batch—without restarting `./rfc-llm`.
-2. **One-Off CLI Overrides**: Passing `--model`, `--router-model`, `--extraction-model`, `--repair-model`, `--query-model`, or `--distill-model` to `./rfc-llm` (or `--model` to `./rfc-think`) overrides the frontmatter `model:` for that CLI session without modifying `prompts/*.md` on disk.
-3. **Frontmatter Stripping & Schema Safety**: [`load_prompt`](../src/prompt_loader.py) strips the `--- ... ---` YAML block before sending the system prompt to LiteLLM, and mandatory Pydantic JSON schemas (`ProtocolApplicabilityReport`, `SectionRoutingDecision`, `CPSAProtocolSpecification`, `SynthesizedReasoningSteps`) are appended automatically in Python.
-4. **Template Placeholders**: [`04_schema_self_correction.md`](04_schema_self_correction.md) supports the `{validation_error}` placeholder for 1-shot retry diagnostics.
-5. **Resilient Fallback**: If frontmatter fields or `.md` files are missing, [`src/prompt_loader.py`](../src/prompt_loader.py) falls back cleanly to built-in defaults (`GLOBAL_FALLBACK_MODEL = "gemini/gemini-3.5-flash-lite"`).
+1. Live hot reload: saving wording edits in any `prompts/0*.md` file takes effect on the next LLM call, including mid batch across long runs, without restarting `rfc-llm`.
+2. Automatic Pydantic schema attachment: `build_schema_system_prompt()` appends the live JSON schema for `LLMBookSplitPlan`, `ProtocolApplicabilityReport`, `SectionRoutingDecision`, `CPSAProtocolSpecification`, `SynthesizedReasoningSteps`, or `SynthesizedJsonReasoningSteps` in Python after reading the prompt body, along with an instruction to return a populated instance rather than the schema definition.
+3. Diagnostic placeholder: [04_schema_self_correction.md](04_schema_self_correction.md) keeps a `{validation_error}` placeholder where the Stage 2 retry injects the exact Pydantic `ValidationError` message.
+4. Response cleanup: `parse_llm_json()` strips `<think>...</think>` reasoning blocks and Markdown code fences, repairs malformed JSON with `json_repair`, and unwraps accidental single element lists or JSON Schema `properties` envelopes before Pydantic validation runs. Phase 3 `<think>` synthesis uses `_parse_think_synthesizer_json()` in [hygiene.py](../src/rfc_llm/generate_think/hygiene.py) so only leading native reasoning preambles before `{` are stripped without truncating JSON fields that mention `<think>`.
+5. Built in fallbacks: if a file in `prompts/` is missing or empty, `load_prompt()` falls back to the corresponding plain text string in `_FALLBACK_PROMPTS` inside `prompt_loader.py` instead of crashing the batch.

@@ -1,12 +1,3 @@
----
-# Phase 3 (JSON IR): First-Principles Formal Reasoning (<think>) Synthesizer
-# Slugs: nous/<model>, strata/<model>, ollama/<model>, gemini/<model>, openai/<model>, anthropic/<model>
-# Verified top teachers on RFC-LLM corpus: nous/mistralai/mistral-large-4-0 (fast/low-cost) and nous/moonshotai/kimi-k3.1-pro (highest fidelity)
-model: nous/mistralai/mistral-large-4-0
-timeout: 3600
-max_tokens: 65536
-temperature: 0.2
----
 You are a formal methods specialist in cryptographic protocol verification using MITRE CPSA 4.4.9 (Cryptographic Protocol Shapes Analyzer) and the RFC-LLM strongly-typed `CPSAProtocolSpecification` JSON Intermediate Representation (IR).
 Your task is to synthesize an authentic, first-principles internal reasoning scratchpad (`<think>` monologue) and its 5 phase summaries showing how an expert reads a cryptographic protocol specification from scratch and derives a complete, schema-valid, formally sound `CPSAProtocolSpecification` JSON object.
 

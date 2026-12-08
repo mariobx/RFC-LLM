@@ -9,15 +9,15 @@ from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from src.generate_think.cli import resolve_output_bundle_dir
-from src.generate_think.think_schema import (
+from rfc_llm.cli.think_cmd import resolve_output_bundle_dir
+from rfc_llm.generate_think.think_schema import (
     SynthesizedJsonReasoningSteps,
     SynthesizedReasoningSteps,
     ThinkArtifactBundle,
 )
-from src.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
-from src.system_config import SYSTEM_CONFIG
-from src.generate_think.dspy_think_synthesizer import (
+from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
+from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.generate_think.dspy_think_synthesizer import (
     CPSAHindsightJsonReasoningSignature,
     CPSAHindsightReasoningSignature,
     CPSAHindsightThinkModule,
@@ -37,7 +37,7 @@ from src.generate_think.dspy_think_synthesizer import (
     process_run_directory,
     process_targets,
 )
-from src.visualizer.think_server import ThinkVisualizerServer
+from rfc_llm.visualizer.think_server import ThinkVisualizerServer
 
 
 def _sample_trajectory_dict() -> dict:
@@ -346,7 +346,7 @@ def test_skip_existing_reuse_and_llm_upgrade_from_deterministic(tmp_path: Path):
 
     # Second deterministic pass with overwrite=False reuses without calling compiler again
     with patch(
-        "src.generate_think.dspy_think_synthesizer.compile_deterministic_reasoning_steps",
+        "rfc_llm.generate_think.dspy_think_synthesizer.compile_deterministic_reasoning_steps",
         side_effect=AssertionError("Should reuse existing deterministic artifact"),
     ):
         reused_path = generate_think_for_trajectory(traj_path, mode="deterministic", overwrite=False)
@@ -355,20 +355,31 @@ def test_skip_existing_reuse_and_llm_upgrade_from_deterministic(tmp_path: Path):
     # Explicit mode="llm" MUST upgrade an existing deterministic stub even with overwrite=False
     fake_steps = compile_deterministic_reasoning_steps(_sample_trajectory_dict())
     with patch(
-        "src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
+        "rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
         return_value=(fake_steps, "dspy_hindsight_llm"),
     ) as mock_llm:
-        upgraded_path = generate_think_for_trajectory(traj_path, mode="llm", overwrite=False)
+        upgraded_path = generate_think_for_trajectory(
+            traj_path,
+            model="openai/test-model",
+            mode="llm",
+            overwrite=False,
+        )
         assert mock_llm.call_count == 1
         upgraded_bundle = ThinkArtifactBundle.model_validate_json(upgraded_path.read_text(encoding="utf-8"))
         assert upgraded_bundle.synthesis_mode == "dspy_hindsight_llm"
+        assert upgraded_bundle.synthesis_model == "openai/test-model"
 
     # Subsequent mode="llm" with overwrite=False now reuses the LLM artifact
     with patch(
-        "src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
+        "rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm",
         side_effect=AssertionError("Should reuse existing LLM artifact"),
     ):
-        reused_llm = generate_think_for_trajectory(traj_path, mode="llm", overwrite=False)
+        reused_llm = generate_think_for_trajectory(
+            traj_path,
+            model="openai/test-model",
+            mode="llm",
+            overwrite=False,
+        )
         assert reused_llm == upgraded_path
 
 
@@ -600,7 +611,7 @@ def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
             raise RuntimeError("504 Gateway Timeout")
         return compile_deterministic_reasoning_steps(trajectory_data), "dspy_hindsight_llm"
 
-    with patch("src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
+    with patch("rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
         generated_pass1 = process_targets(
             target_paths=[run_dir],
             model="nous/deepseek/deepseek-v4-pro",
@@ -627,7 +638,7 @@ def test_multi_wave_retry_queue_and_failed_jobs_ledger(tmp_path):
     # Second invocation with default skip-existing reuses proto_ok & proto_flaky (0 new LLM calls)
     # and resolves proto_dead cleanly, pruning failed_jobs.json to [].
     dead_should_pass["ok"] = True
-    with patch("src.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
+    with patch("rfc_llm.generate_think.dspy_think_synthesizer.synthesize_reasoning_steps_via_dspy_or_llm", side_effect=_fake_synth):
         generated_pass2 = process_targets(
             target_paths=[run_dir],
             model="nous/deepseek/deepseek-v4-pro",
@@ -851,9 +862,10 @@ def test_json_target_llm_path_uses_json_prompt_template(tmp_path: Path):
 
     def _fake_completion(**kwargs):
         captured_messages["messages"] = kwargs["messages"]
+        captured_messages["kwargs"] = kwargs
         return _FakeResp()
 
-    with patch("src.generate_think.dspy_think_synthesizer.litellm.completion", side_effect=_fake_completion):
+    with patch("rfc_llm.generate_think.dspy_think_synthesizer.litellm.completion", side_effect=_fake_completion):
         out_path = generate_think_for_trajectory(
             traj_path,
             model="strata/unsloth-iq4_xs",
@@ -862,6 +874,7 @@ def test_json_target_llm_path_uses_json_prompt_template(tmp_path: Path):
         )
 
     assert out_path == (rfc_dir / "test_proto_think_json.json").resolve()
+    assert "max_tokens" not in captured_messages["kwargs"]
     sys_msg = captured_messages["messages"][0]["content"]
     usr_msg = captured_messages["messages"][1]["content"]
     assert "CPSAProtocolSpecification" in sys_msg
