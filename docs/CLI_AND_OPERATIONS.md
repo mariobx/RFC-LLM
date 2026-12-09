@@ -180,7 +180,9 @@ Key flags for `rfc-llm think`:
 | `--target-format` | `scm` | Target completion format: `scm` (MITRE CPSA `.scm`) or `json` (`CPSAProtocolSpecification` Pydantic JSON IR) |
 | `--json-system-prompt` | `compact` | System prompt format when `--target-format json` is active: `compact` (~250 token summary), `schema` (deduplicated JSON schema), or `stage2` (full `03_protocol_extraction.md` plus schema) |
 | `--output-name` / `-o <NAME>` | None | Creates a self contained flat dataset directory at `output/<safe_name>` (or `<bundle_dir>/<safe_name>`) without mutating source runs |
-| `--bundle-dir <DIR>` | None | Exports self contained per protocol folders (all `.scm`, `.xhtml`, `_trajectory.json`, `_think.json`, slices, logs) plus top level `MANIFEST.csv`, `sft_train.jsonl`, and `dpo_pairs.jsonl` |
+| `--bundle-dir <DIR>` | None | Exports self contained per protocol folders (all `.scm`, `.xhtml`, `_trajectory.json`, `_think.json`, slices, logs) plus top level `MANIFEST.csv`, `sft_train.jsonl`, `dpo_pairs.jsonl`, and `dataset_hygiene_audit.json` |
+| `--val-ratio <FLOAT>` | `0.0` | Optional cluster aware zero leakage validation split ratio (`0.0` to `0.5`); groups obsoleted RFC shingle overlaps and multi section specs before exporting `sft_train_split.jsonl`, `sft_val_split.jsonl`, `dpo_train_split.jsonl`, and `dpo_val_split.jsonl` |
+| `--group-families` | `False` | When `--val-ratio > 0`, keeps entire protocol families (`TLS`, `IKEv2`, `Noise`, `SSH`, `EAP`, `GDOI`, `RADIUS`, `SNMP`, `Mobile IP`, `CMP`, `Kerberos`, `PAKE`) strictly on one side of the train/val split |
 | `--mode` | `auto` | `auto` (DSPy/LLM with deterministic fallback), `llm` (strict LLM only), or `deterministic` (zero LLM programmatic rendering) |
 | `--min-tier` | `BRONZE` | Lowest quality tier to include: `GOLD`, `SILVER`, `BRONZE`, or `REJECTED` |
 | `--workers` / `-j` | `4` (`1` if deterministic) | Parallel synthesis worker threads |
@@ -257,7 +259,7 @@ When `--host` is `127.0.0.1`, `localhost`, or `::1`, the viewer opens a local br
 pytest tests/
 ```
 
-The suite covers document intake (`test_document_ingestion.py`, `test_non_rfc_and_rfc_style.py`), CPSA 4.4.9 scoping and prompt loading (`test_cpsa_scoping_and_prompts.py`), stage LLM configuration and unified CLI flags (`test_stage_config_and_prompts.py`, `test_cli_typer.py`), KB indexing and the agentic searcher (`test_cpsa_kb_and_agentic_searcher.py`), AST compilation and verification (`test_code_generation_and_verification.py`, `test_main_pipeline_orchestrator.py`), quality grading and timeout hardening (`test_trajectory_and_hardening.py`), Phase 3 `<think>` synthesis (`test_generate_think.py`), and the web visualizers (`test_visualizer_and_events.py`, `test_visualizer_tabs.py`).
+The suite covers document intake (`test_document_ingestion.py`, `test_non_rfc_and_rfc_style.py`), CPSA 4.4.9 scoping and prompt loading (`test_cpsa_scoping_and_prompts.py`), stage LLM configuration and unified CLI flags (`test_stage_config_and_prompts.py`, `test_cli_typer.py`), KB indexing and the agentic searcher (`test_cpsa_kb_and_agentic_searcher.py`), AST compilation and verification (`test_code_generation_and_verification.py`, `test_main_pipeline_orchestrator.py`), quality grading and timeout hardening (`test_trajectory_and_hardening.py`), systemic IR/DPO/evaluator/split hygiene (`test_systemic_hardening.py`), Phase 3 `<think>` synthesis (`test_generate_think.py`), and the web visualizers (`test_visualizer_and_events.py`, `test_visualizer_tabs.py`).
 
 ## Troubleshooting
 

@@ -11,6 +11,51 @@ from rfc_llm.logging_config import get_pipeline_logger
 
 logger = get_pipeline_logger("roletran_gate")
 
+__all__ = [
+    "RoletranVerificationResult",
+    "_strip_scm_comments_and_strings",
+    "verify_role_executability",
+]
+
+
+def _strip_scm_comments_and_strings(scm_text: str) -> str:
+    """Strips Scheme `;...` line comments and `\"...\"` string literals while preserving newlines/spaces."""
+    out: list[str] = []
+    in_comment = False
+    in_string = False
+    escape = False
+
+    for ch in scm_text:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append("\n")
+            continue
+
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+                out.append(" ")
+            elif ch == "\n":
+                out.append("\n")
+            continue
+
+        if ch == ";":
+            in_comment = True
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(" ")
+            continue
+
+        out.append(ch)
+
+    return "".join(out)
+
 
 class RoletranVerificationResult(BaseModel):
     """Result of the static executability verification pass."""
@@ -42,8 +87,14 @@ def verify_role_executability(
         with open(scm_path, "r", encoding="utf-8") as f:
             scm_content = f.read()
 
-        is_dh = "diffie-hellman" in scm_content
-        has_stateful_locn = bool(re.search(r"\(\s*(?:load|stor)\b|\blocn\s*\)", scm_content))
+        code_only = _strip_scm_comments_and_strings(scm_content)
+        is_dh = bool(
+            re.search(
+                r"\(\s*defprotocol\s+\S+\s+diffie-hellman\b|\(\s*algebra\s+diffie-hellman\s*\)",
+                code_only,
+            )
+        )
+        has_stateful_locn = bool(re.search(r"\(\s*(?:load|stor)\b|\blocn\s*\)", code_only))
         if is_dh or has_stateful_locn:
             # MITRE CPSA 4.4.9 cpsa4roletran only supports stateless basic algebra (send/recv over chan).
             # For Diffie-Hellman or stateful locn/load/stor protocols, validate pre-flight syntax and role well-formedness using cpsa4.

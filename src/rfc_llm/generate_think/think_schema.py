@@ -155,6 +155,38 @@ class DPOContrastivePair(BaseModel):
         ...,
         description="Compiler-rejected specification (.scm or rejected_ast JSON) from this failed attempt",
     )
+    is_dh: bool = Field(
+        default=False,
+        description="True when the protocol uses the Diffie-Hellman message algebra",
+    )
+    error_category: str = Field(
+        default="other",
+        description="Normalized compiler/solver error bucket (dh_herald, roletran_destruct, roletran_build, undeclared_var, sort_algebra, skeleton_wellformed, timeout_snowball, syntax, other)",
+    )
+    chosen_body_sha256: str = Field(
+        default="",
+        description="Functional (comment/herald-title/snowball-option invariant) SHA-256 digest of the chosen specification",
+    )
+    rejected_body_sha256: str = Field(
+        default="",
+        description="Functional (comment/herald-title/snowball-option invariant) SHA-256 digest of the rejected specification",
+    )
+    herald_identical: bool = Field(
+        default=True,
+        description="True when chosen and rejected specifications share an identical herald form/comment",
+    )
+    comment_delta_chars: int = Field(
+        default=0,
+        description="Total comment character length in chosen minus rejected (monitors verbosity/comment-length shortcuts)",
+    )
+    code_diff_lines: int = Field(
+        default=0,
+        description="Number of non-comment differing lines between rejected and chosen specifications",
+    )
+    think_chosen_bias: int = Field(
+        default=0,
+        description="Chosen-only minus rejected-only identifier hits inside the shared <think> prefix",
+    )
 
 
 class ThinkArtifactBundle(BaseModel):

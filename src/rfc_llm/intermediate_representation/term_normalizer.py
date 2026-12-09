@@ -23,6 +23,7 @@ from rfc_llm.intermediate_representation.cpsa_grammar import (
 __all__ = [
     "CPSATerm",
     "sanitize_cpsa_symbol",
+    "sanitize_cpsa_comment_string",
     "extract_term_tokens",
     "normalize_cpsa_term",
 ]
@@ -62,13 +63,36 @@ def sanitize_cpsa_symbol(symbol: str) -> str:
     """Sanitizes an identifier to conform strictly to CPSA S-expression symbol grammar.
 
     CPSA allows alphanumeric characters and +-*/<=>!?$:%_&~^.
-    Periods (.), spaces, and other punctuation are forbidden in unquoted atoms.
+    Periods (.), spaces, and other punctuation are forbidden in unquoted atoms,
+    and unquoted identifiers cannot begin with a digit or signed digit (which
+    MITRE CPSA's Scheme lexer rejects with `Bad char after number`).
     """
     if not symbol:
         return "prot"
     sanitized = re.sub(r"[\.\s]+", "-", symbol)
     sanitized = re.sub(r"[^a-zA-Z0-9+\-*/<=>!?$:%_&~^]", "", sanitized)
-    return sanitized.strip("-") or "prot"
+    sanitized = sanitized.strip("-")
+    if not sanitized:
+        return "prot"
+    if sanitized[0].isdigit() or re.match(r"^[+-]\d", sanitized) or sanitized in ("+", "-"):
+        sanitized = f"p_{sanitized}"
+    return sanitized
+
+
+def sanitize_cpsa_comment_string(text: Optional[str]) -> Optional[str]:
+    """Sanitizes free-form text for safe emission inside a CPSA Scheme double-quoted string.
+
+    Strips literal escape sequences (`\\r`, `\\n`, `\\t`) and ASCII control characters,
+    normalizes escaped quotes (`\\\"`) and raw quotes (`\"`) to `'`, replaces remaining
+    backslashes with `/`, collapses whitespace, and returns `None` if empty.
+    """
+    if text is None:
+        return None
+    cleaned = re.sub(r"\\[rnt]", " ", str(text))
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = cleaned.replace('\\"', "'").replace("\\", "/").replace('"', "'")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or None
 
 
 def _quote_cpsa_tag_literal(val: str) -> str:
@@ -76,7 +100,10 @@ def _quote_cpsa_tag_literal(val: str) -> str:
     inner = val.strip()
     if len(inner) >= 2 and inner.startswith('"') and inner.endswith('"'):
         inner = inner[1:-1]
-    inner = inner.replace("\\", "/").replace('"', "'")
+    inner = re.sub(r"\\[rnt]", " ", inner)
+    inner = re.sub(r"[\x00-\x1f\x7f]+", " ", inner)
+    inner = inner.replace('\\"', "'").replace("\\", "/").replace('"', "'")
+    inner = re.sub(r"\s+", " ", inner).strip()
     return f'"{inner}"'
 
 

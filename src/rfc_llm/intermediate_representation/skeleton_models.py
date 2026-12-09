@@ -5,6 +5,7 @@ with positional keyword scoping (Tables 10.1 & 10.6), implied sort inference,
 and CPSA JSON serialization.
 """
 
+import json
 from typing import Any, Dict, List, Optional, Set
 
 from pydantic import BaseModel, Field, model_validator
@@ -20,6 +21,7 @@ from rfc_llm.intermediate_representation.term_normalizer import (
     _validate_no_mesg_encryption_key,
     extract_term_tokens,
     normalize_cpsa_term,
+    sanitize_cpsa_comment_string,
     sanitize_cpsa_symbol,
 )
 
@@ -148,6 +150,37 @@ class CPSAPreskeleton(BaseModel):
                     listener,
                     mesg_vars,
                     f"skeleton[{self.protocol_name}].listeners",
+                )
+        return self
+
+    @model_validator(mode="after")
+    def validate_listener_not_non_originating(self) -> "CPSAPreskeleton":
+        """Prevents MITRE CPSA fatal `Skeleton not well formed: non-orig <term> carried` errors."""
+        if not self.listeners or (not self.non_originating and not self.pen_non_originating):
+            return self
+        akey_vars = {var.name for var in self.variables if var.sort == CPSASortEnum.AKEY} | {
+            sanitize_cpsa_symbol(var.name) for var in self.variables if var.sort == CPSASortEnum.AKEY
+        }
+        name_vars = {var.name for var in self.variables if var.sort == CPSASortEnum.NAME} | {
+            sanitize_cpsa_symbol(var.name) for var in self.variables if var.sort == CPSASortEnum.NAME
+        }
+
+        def _canonical_term_key(term: Any) -> str:
+            norm = normalize_cpsa_term(term, akey_vars=akey_vars, name_vars=name_vars)
+            return json.dumps(norm, sort_keys=True)
+
+        non_orig_keys = {
+            _canonical_term_key(t)
+            for t in (self.non_originating + self.pen_non_originating)
+        }
+        for listener in self.listeners:
+            if _canonical_term_key(listener) in non_orig_keys:
+                raise ValueError(
+                    f"Term {listener!r} in skeleton '{self.protocol_name}' cannot appear in both "
+                    "`listeners` (deflistener) and `non_originating`/`pen_non_originating`: "
+                    "MITRE CPSA rejects this with `Skeleton not well formed: non-orig <term> carried`. "
+                    "Keep long-term non-originating keys in `non_originating` and only list transmitted "
+                    "or derived session secrets in `listeners`."
                 )
         return self
 
@@ -327,7 +360,8 @@ class CPSAPreskeleton(BaseModel):
         if self.facts:
             skel_form.append(["facts"] + self.facts)
 
-        if self.comment:
-            skel_form.append(["comment", f'"{self.comment}"'])
+        clean_comment = sanitize_cpsa_comment_string(self.comment)
+        if clean_comment:
+            skel_form.append(["comment", f'"{clean_comment}"'])
 
         return skel_form

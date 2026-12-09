@@ -1,5 +1,14 @@
 """Verification Engine package for Stages 4, 5 & 6 roletran check, self-healing repair, and MITRE CPSA compilation."""
 
+from rfc_llm.verification_engine.candidate_evaluator import (
+    CandidateEvaluationResult,
+    CandidateExtractionResult,
+    check_scm_cryptographic_primitives,
+    check_scm_non_trivial_ast,
+    detect_repetition_loop,
+    evaluate_cpsa_candidate,
+    extract_think_and_candidate,
+)
 from rfc_llm.verification_engine.compiler_diagnostic_repair import (
     fallback_sanitize_diagnostic_query,
     formulate_rag_diagnostic_query,
@@ -12,6 +21,7 @@ from rfc_llm.verification_engine.mitre_build_orchestrator import (
 )
 from rfc_llm.verification_engine.roletran_executability_gate import (
     RoletranVerificationResult,
+    _strip_scm_comments_and_strings,
     verify_role_executability,
 )
 from rfc_llm.verification_engine.snowball_autopsy import (
@@ -30,7 +40,15 @@ from rfc_llm.verification_engine.trajectory_metadata_exporter import (
 )
 
 __all__ = [
+    "CandidateExtractionResult",
+    "CandidateEvaluationResult",
+    "extract_think_and_candidate",
+    "detect_repetition_loop",
+    "check_scm_cryptographic_primitives",
+    "check_scm_non_trivial_ast",
+    "evaluate_cpsa_candidate",
     "RoletranVerificationResult",
+    "_strip_scm_comments_and_strings",
     "verify_role_executability",
     "CPSABuildArtifacts",
     "CPSABuildError",

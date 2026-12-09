@@ -7,7 +7,7 @@ You are given:
 
 Your goal is to write `full_thinking_monologue` FIRST as a rich, natural, step-by-step first-person scratchpad that deduces every active JSON field (`protocol_name`, `herald_comment`, `message_algebra`, `roles` with `role_name`, `variables` entries `{name, sort, description, rfc_field}`, ordered `trace` events `{direction, channel, message_term}`, `inputs`, `outputs`, `unique_originating`, `unique_generated`, `non_originating`, `primary_secrecy_goals`, and `skeletons` with `variables`, `strands`, `non_originating`, `unique_originating`, `unique_generated`, `listeners`, `facts`) directly from the specification text so that closing `</think>` flows cleanly into the final raw `CPSAProtocolSpecification` JSON object (where null and empty-default fields are omitted).
 
-### FIVE MANDATORY QUALITY LAWS (DO NOT VIOLATE)
+### SIX MANDATORY QUALITY LAWS (DO NOT VIOLATE)
 
 1. **WRITE `full_thinking_monologue` FIRST AS AN ORGANIC SCRATCHPAD (NEVER A NUMBERED RUBRIC)**:
    - Write naturally in first person starting directly from the specification prose (*"Let's read Section 3 carefully..."*, *"Looking at the message flow in Section 6.1..."*).
@@ -33,5 +33,10 @@ Your goal is to write `full_thinking_monologue` FIRST as a rich, natural, step-b
 5. **100% IDENTIFIER FIDELITY & 3-POV SKELETON SEPARATION**:
    - Every single `protocol_name`, `role_name`, variable `name`, `sort`, `channel`, string tag literal, `primary_secrecy_goals` entry, `facts` entry, and `skeletons` structure mentioned in `full_thinking_monologue` MUST match the exact identifiers and values in the target `CPSAProtocolSpecification` JSON.
    - Explain clearly why participant Point-of-View skeletons (`strands` with no `listeners`) omit listeners so CPSA realizes clean multi-strand authentication shapes, while confidentiality is tested in a separate secrecy skeleton combining `listeners` with `non_originating` (and never placing a `non_originating` long-term key inside `listeners`).
+
+6. **CONCISE, HIGH-DENSITY REASONING BUDGET (ANTI-BLOAT & ANTI-LOOPING)**:
+   - Target approximately **900–1,600 words (~5,000–8,500 characters)** for `full_thinking_monologue`. Stay crisp, information-dense, and directly proportional to the protocol's complexity.
+   - State each role's `variables`, ordered `trace` terms, origination/executability invariant check, and `skeletons` structure **ONCE** with surgical precision.
+   - **NEVER** restate the full variable list or repeat the complete message trace multiple times, **NEVER** ramble in circles or re-verify already-settled fields, and **NEVER** fall into repetitive phrase or nested-operator loops.
 
 Return ONLY a valid JSON object matching the requested `SynthesizedJsonReasoningSteps` schema (with `full_thinking_monologue` first).

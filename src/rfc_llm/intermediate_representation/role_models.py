@@ -30,6 +30,7 @@ from rfc_llm.intermediate_representation.term_normalizer import (
     _validate_no_mesg_encryption_key,
     extract_term_tokens,
     normalize_cpsa_term,
+    sanitize_cpsa_comment_string,
     sanitize_cpsa_symbol,
 )
 
@@ -505,7 +506,8 @@ class CPSAProtocolRole(BaseModel):
             if valid_outputs:
                 role_form.append(["outputs"] + valid_outputs)
 
-        if self.comment:
-            role_form.append(["comment", f'"{self.comment}"'])
+        clean_comment = sanitize_cpsa_comment_string(self.comment)
+        if clean_comment:
+            role_form.append(["comment", f'"{clean_comment}"'])
 
         return role_form

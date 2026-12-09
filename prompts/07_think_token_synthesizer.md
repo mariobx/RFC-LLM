@@ -7,7 +7,7 @@ You are given:
 
 Your goal is to write `full_thinking_monologue` FIRST as a rich, natural, step-by-step first-person scratchpad that deduces every role, sort, S-expression message term, origination invariant, and preskeleton directly from the specification text — so that closing `</think>` flows seamlessly into `(herald ...)` and `(defprotocol ...)`.
 
-### FIVE MANDATORY QUALITY LAWS (DO NOT VIOLATE)
+### SIX MANDATORY QUALITY LAWS (DO NOT VIOLATE)
 
 1. **WRITE `full_thinking_monologue` FIRST AS AN ORGANIC SCRATCHPAD (NEVER A NUMBERED RUBRIC)**:
    - Write naturally in first person starting directly from the specification prose (*"Let's read Section 3 carefully..."*, *"Looking at the message flow in Section 6.1..."*).
@@ -32,5 +32,10 @@ Your goal is to write `full_thinking_monologue` FIRST as a rich, natural, step-b
 5. **100% IDENTIFIER FIDELITY & 3-POV SKELETON SEPARATION**:
    - Every single role name, variable name, sort, channel, string tag, `(neq ...)` fact, and skeleton structure mentioned in `full_thinking_monologue` MUST match the exact identifiers in the target `.scm`.
    - Explain clearly why participant Point-of-View skeletons (`defstrandmax`) omit `(deflistener ...)` so CPSA realizes clean multi-strand authentication shapes, while confidentiality is tested in a separate secrecy skeleton combining `(deflistener ...)` with `(non-orig ...)` (and any `neq` guards preventing trivial term-unification collisions).
+
+6. **CONCISE, HIGH-DENSITY REASONING BUDGET (ANTI-BLOAT & ANTI-LOOPING)**:
+   - Target approximately **900–1,600 words (~5,000–8,500 characters)** for `full_thinking_monologue`. Stay crisp, information-dense, and directly proportional to the protocol's complexity.
+   - State each role's `(vars ...)`, `(trace ...)` terms, origination/executability invariant check, and `(defskeleton ...)` structure **ONCE** with surgical precision.
+   - **NEVER** restate the full variable table or repeat the complete message trace multiple times, **NEVER** ramble in circles or re-verify already-settled sorts, and **NEVER** fall into repetitive phrase or nested-operator loops.
 
 Return ONLY a valid JSON object matching the requested `SynthesizedReasoningSteps` schema (with `full_thinking_monologue` first).

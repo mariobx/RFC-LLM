@@ -218,6 +218,30 @@ def think_command(
             rich_help_panel="Format & Output",
         ),
     ] = False,
+    val_ratio: Annotated[
+        float,
+        typer.Option(
+            "--val-ratio",
+            min=0.0,
+            max=0.5,
+            help=(
+                "Optional cluster-aware zero-leakage validation split ratio "
+                "(e.g. 0.1 exports sft_train_split/sft_val_split & dpo_train_split/dpo_val_split)."
+            ),
+            rich_help_panel="Format & Output",
+        ),
+    ] = 0.0,
+    group_families: Annotated[
+        bool,
+        typer.Option(
+            "--group-families",
+            help=(
+                "When --val-ratio > 0, keep entire protocol families "
+                "(TLS, IKEv2, Noise, SSH, etc.) on one side of the train/val split."
+            ),
+            rich_help_panel="Format & Output",
+        ),
+    ] = False,
     # --- Execution ---
     workers: Annotated[
         Optional[int],
@@ -337,6 +361,8 @@ def think_command(
     print(f"- Min Tier    : {min_tier}")
     print(f"- Resume Mode : {'overwrite' if overwrite else 'skip-existing'}")
     print(f"- Deduplicate : {not no_dedup}")
+    if val_ratio > 0.0:
+        print(f"- Val Split   : {val_ratio:.2f} (group_families={group_families})")
 
     think_server = None
     if visualize:
@@ -367,6 +393,8 @@ def think_command(
         json_system_prompt_mode=json_system_prompt,
         max_tokens=effective_max_tokens,
         timeout=effective_timeout,
+        val_ratio=val_ratio,
+        group_families=group_families,
     )
     elapsed = time.monotonic() - t0
     cost_summary = get_think_cost_summary()
@@ -385,6 +413,14 @@ def think_command(
             print(f"  SFT Dataset     : {resolved_bundle_dir / 'sft_train.jsonl'}")
             if (resolved_bundle_dir / "dpo_pairs.jsonl").exists():
                 print(f"  DPO Pairs       : {resolved_bundle_dir / 'dpo_pairs.jsonl'}")
+            if (resolved_bundle_dir / "sft_train_split.jsonl").exists():
+                print(f"  SFT Train Split : {resolved_bundle_dir / 'sft_train_split.jsonl'}")
+                print(f"  SFT Val Split   : {resolved_bundle_dir / 'sft_val_split.jsonl'}")
+            if (resolved_bundle_dir / "dpo_train_split.jsonl").exists():
+                print(f"  DPO Train Split : {resolved_bundle_dir / 'dpo_train_split.jsonl'}")
+                print(f"  DPO Val Split   : {resolved_bundle_dir / 'dpo_val_split.jsonl'}")
+            if (resolved_bundle_dir / "dataset_hygiene_audit.json").exists():
+                print(f"  Hygiene Audit   : {resolved_bundle_dir / 'dataset_hygiene_audit.json'}")
     if failed_jobs:
         print(
             f"\n  FAILED PROTOCOLS ({len(failed_jobs)} unresolved — saved to failed_jobs.json; "

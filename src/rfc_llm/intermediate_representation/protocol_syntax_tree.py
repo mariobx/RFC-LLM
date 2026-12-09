@@ -31,6 +31,7 @@ from rfc_llm.intermediate_representation.term_normalizer import (
     _FORBIDDEN_AT_TOP_LEVEL,
     extract_term_tokens,
     normalize_cpsa_term,
+    sanitize_cpsa_comment_string,
     sanitize_cpsa_symbol,
 )
 
@@ -44,6 +45,7 @@ __all__ = [
     "CPSAPreskeleton",
     "CPSAProtocolSpecification",
     "sanitize_cpsa_symbol",
+    "sanitize_cpsa_comment_string",
     "extract_term_tokens",
     "normalize_cpsa_term",
 ]
@@ -102,9 +104,8 @@ class CPSAProtocolSpecification(BaseModel):
     )
 
     def has_cryptographic_primitives(self) -> bool:
-        """Returns True if the specification uses at least one CPSA cryptographic operator, key sort, or secure channel."""
+        """Returns True iff at least one role trace actually uses a CPSA cryptographic operator or secure channel."""
         crypto_ops = {"enc", "hash", "ltk", "pubk", "privk", "invk", "bltk", "exp", "gen", "mul", "rec"}
-        crypto_sorts = {"skey", "akey", "rndx", "expt", "base"}
 
         def _term_has_crypto(term: Any) -> bool:
             if isinstance(term, list) and term:
@@ -114,22 +115,21 @@ class CPSAProtocolSpecification(BaseModel):
             return False
 
         for role in self.roles:
-            if role.confidential_channels or role.authenticated_channels:
-                return True
-            if role.non_originating or role.pen_non_originating or role.unique_generated:
-                return True
-            for v in role.variables:
-                if v.sort.value in crypto_sorts:
-                    return True
+            secure_channels = {
+                sanitize_cpsa_symbol(ch)
+                for ch in (role.confidential_channels + role.authenticated_channels)
+                if ch
+            }
             for ev in role.trace:
                 if _term_has_crypto(ev.message_term):
                     return True
-            for t in role.inputs + role.outputs + role.unique_originating:
-                if _term_has_crypto(t):
+                if (
+                    secure_channels
+                    and ev.direction in ("send", "recv")
+                    and ev.channel
+                    and sanitize_cpsa_symbol(ev.channel) in secure_channels
+                ):
                     return True
-        for skel in self.skeletons:
-            if skel.non_originating or skel.pen_non_originating or skel.unique_generated:
-                return True
         return False
 
     @model_validator(mode="before")
@@ -230,7 +230,11 @@ class CPSAProtocolSpecification(BaseModel):
         payload: List[List[Any]] = []
 
         # Every SCM file MUST have a herald declaration as the first form per MITRE CPSA Table 10.1
-        herald_text = self.herald_comment or f"{self.protocol_name} Protocol Verification Suite"
+        herald_text = (
+            sanitize_cpsa_comment_string(self.herald_comment)
+            or sanitize_cpsa_comment_string(f"{self.protocol_name} Protocol Verification Suite")
+            or "Protocol Verification Suite"
+        )
         herald_form: List[Any] = ["herald", f'"{herald_text}"']
         if self.message_algebra == "diffie-hellman":
             herald_form.append(["algebra", "diffie-hellman"])

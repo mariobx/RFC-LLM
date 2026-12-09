@@ -1,7 +1,7 @@
 """Phase 3 Agentic DSPy Hindsight Reasoning (<think>) Synthesizer Public Facade.
 
 Re-exports the modular Phase 3 synthesizer surface (`hygiene`, `deterministic`,
-`dataset_builder`, `llm_synthesizer`, and `runner`) and preserves full backwards
+`dataset_builder`, `llm_synthesizer`, `split_hygiene`, and `runner`) and preserves full backwards
 compatibility for external callers and `unittest.mock.patch` targets.
 """
 
@@ -70,6 +70,14 @@ from rfc_llm.generate_think.runner import (
     process_run_directory,
     process_targets,
 )
+from rfc_llm.generate_think.split_hygiene import (
+    audit_dataset_hygiene,
+    cluster_protocol_records,
+    extract_document_base_key,
+    extract_word_shingles,
+    infer_protocol_family,
+    split_sft_and_dpo_zero_leakage,
+)
 
 __all__ = [
     "litellm",
@@ -96,4 +104,10 @@ __all__ = [
     "generate_think_for_trajectory",
     "process_targets",
     "process_run_directory",
+    "extract_word_shingles",
+    "extract_document_base_key",
+    "infer_protocol_family",
+    "cluster_protocol_records",
+    "split_sft_and_dpo_zero_leakage",
+    "audit_dataset_hygiene",
 ]

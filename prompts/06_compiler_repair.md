@@ -55,5 +55,8 @@ Common Diagnostics & Fixes:
      * Separate fresh `uniq-orig` nonces (`"sort": "data"`) from predictable RFC identifiers/headers/labels (`"sort": "text"`), and include both communicating `name` variables inside encrypted flights so augmented strands bind to existing principals.
 10. "Missing channel" or Channel Omission:
    - Every trace event in `CPSAProtocolRole.trace` MUST include `"channel": "<chan_var>"` where `<chan_var>` is declared with `"sort": "chan"` in `variables` and listed in `inputs`. NEVER drop the channel variable when repairing a trace.
+11. Clean Metadata Comments & Descriptions (Zero Meta-Repair Commentary):
+   - NEVER include meta-repair commentary or compiler-debugging narration (such as `Repair:`, `Attempt #`, `to satisfy cpsa4roletran`, `previous attempt`, or `snowball`) inside `herald_comment`, `comment`, or `description` fields.
+   - Keep `herald_comment`, `comment`, and `description` strictly focused on the RFC protocol semantics and formal verification objective, on a single clean line without embedded newlines or raw quotes.
 
 Return ONLY the repaired, valid CPSAProtocolSpecification matching the requested JSON schema.

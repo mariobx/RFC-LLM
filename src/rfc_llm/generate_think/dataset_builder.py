@@ -2,12 +2,13 @@
 
 import copy
 import datetime as dt
+import difflib
 import json
 import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from rfc_llm.generate_think.hygiene import (
     DEFAULT_JSON_SYSTEM_PROMPT_MODE,
@@ -16,10 +17,17 @@ from rfc_llm.generate_think.hygiene import (
     _clean_rfc_title,
     _clean_scm_herald_repair_logs,
     _clean_spec_slice,
+    _ensure_dh_herald_consistency,
+    _normalize_dpo_scm_pair,
     _normalize_json_system_prompt_mode,
     _normalize_target_format,
     _serialize_protocol_ast_json,
     _strip_archival_scm_headers,
+    _strip_json_comment_and_herald_fields,
+    _strip_repair_meta_comments_scm,
+    audit_think_for_dpo_leakage,
+    classify_compiler_error,
+    compute_functional_body_sha256,
 )
 from rfc_llm.generate_think.think_schema import DPOContrastivePair, ThinkArtifactBundle
 from rfc_llm.intermediate_representation.cpsa_grammar import CPSA_TERM_JSON_SCHEMA
@@ -170,6 +178,8 @@ def _build_sft_and_dpo_records(
     verbatim_slice = _clean_spec_slice(raw_slice)
 
     final_out = trajectory_data.get("final_verified_output", {})
+    final_ast: Optional[Dict[str, Any]] = None
+    chosen_json_dpo_base = ""
     if fmt == "json":
         final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
         final_target_clean = _serialize_protocol_ast_json(
@@ -182,6 +192,13 @@ def _build_sft_and_dpo_records(
             raise ValueError(
                 f"Cannot build JSON-target SFT/DPO record for {rfc_id}: trajectory has neither final_ast nor initial_ast."
             )
+        chosen_json_dpo_base = _serialize_protocol_ast_json(
+            final_ast,
+            validate=True,
+            rfc_title=rfc_title,
+            protocol_name=protocol_name_meta,
+            for_dpo=True,
+        )
         system_prompt = build_json_sft_system_prompt(json_system_prompt_mode)
         user_message = (
             f"Synthesize a formally verified MITRE CPSA 4.4.9 CPSAProtocolSpecification JSON specification "
@@ -193,11 +210,14 @@ def _build_sft_and_dpo_records(
             or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
             or ""
         )
+        final_target_clean = _strip_archival_scm_headers(raw_final_scm)
         final_target_clean = _clean_scm_herald_repair_logs(
-            _strip_archival_scm_headers(raw_final_scm),
+            final_target_clean,
             rfc_title=rfc_title,
             protocol_name=protocol_name_meta,
         )
+        final_target_clean = _strip_repair_meta_comments_scm(final_target_clean)
+        final_target_clean = _ensure_dh_herald_consistency(final_target_clean)
         system_prompt = SFT_SYSTEM_PROMPT
         user_message = (
             f"Synthesize a formally verified MITRE CPSA 4.4.9 specification for {rfc_id} ({rfc_title}) "
@@ -214,33 +234,112 @@ def _build_sft_and_dpo_records(
         {"role": "assistant", "content": chosen_completion},
     ]
 
+    def _json_comment_chars(obj: Dict[str, Any]) -> int:
+        total = 0
+        for section_key in ("roles", "skeletons"):
+            for entry in obj.get(section_key) or []:
+                if isinstance(entry, dict) and isinstance(entry.get("comment"), str):
+                    total += len(entry["comment"])
+        return total
+
     dpo_pairs: List[DPOContrastivePair] = []
+    seen_rejected_hashes: Set[str] = set()
     for stage_key, stage_label in (
         ("stage5_preflight_gate", "stage5_roletran"),
         ("stage6_cpsa4_solver", "stage6_cpsa4"),
     ):
         stage_obj = trajectory_data.get(stage_key, {})
         for att in stage_obj.get("repair_attempts", []):
+            diag = _clean_compiler_diagnostic(
+                att.get("parsed_diagnostic") or att.get("raw_stderr"),
+                fallback="Compiler verification failure",
+            )
+            error_cat = classify_compiler_error(diag, stage=stage_label)
+
             if fmt == "json":
-                # Validate & normalize rejected_ast identically to chosen final_ast so schema-default
-                # keys never create a spurious DPO shortcut (falls back safely if invalid).
-                rejected_target_clean = _serialize_protocol_ast_json(
+                # Validate & normalize chosen and rejected ASTs with for_dpo=True (no herald_options)
+                # and harmonize herald_comment identically so DPO pairs never diverge on herald metadata.
+                chosen_for_dpo = chosen_json_dpo_base
+                rejected_for_dpo = _serialize_protocol_ast_json(
                     att.get("rejected_ast"),
                     validate=True,
                     rfc_title=rfc_title,
                     protocol_name=protocol_name_meta,
+                    for_dpo=True,
                 )
+                if not chosen_for_dpo or not rejected_for_dpo:
+                    continue
+
+                herald_identical = True
+                comment_delta_chars = 0
+                code_diff_lines = 0
+                is_dh = str(rfc_meta.get("algebra", "basic")).lower() == "diffie-hellman"
+                try:
+                    chosen_obj = json.loads(chosen_for_dpo)
+                    rejected_obj = json.loads(rejected_for_dpo)
+                    if isinstance(chosen_obj, dict) and isinstance(rejected_obj, dict):
+                        if "herald_comment" in chosen_obj:
+                            rejected_obj["herald_comment"] = chosen_obj["herald_comment"]
+                        else:
+                            rejected_obj.pop("herald_comment", None)
+                        rejected_for_dpo = json.dumps(rejected_obj, indent=2, ensure_ascii=False)
+                        herald_identical = (
+                            chosen_obj.get("herald_comment") == rejected_obj.get("herald_comment")
+                            and chosen_obj.get("herald_options") == rejected_obj.get("herald_options")
+                        )
+                        is_dh = str(chosen_obj.get("message_algebra", "")).lower() == "diffie-hellman"
+                        comment_delta_chars = _json_comment_chars(chosen_obj) - _json_comment_chars(rejected_obj)
+                        c_nc = json.dumps(
+                            _strip_json_comment_and_herald_fields(chosen_obj),
+                            indent=2,
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        ).splitlines()
+                        r_nc = json.dumps(
+                            _strip_json_comment_and_herald_fields(rejected_obj),
+                            indent=2,
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        ).splitlines()
+                        code_diff_lines = sum(
+                            1 for ln in difflib.ndiff(r_nc, c_nc) if ln.startswith("+ ") or ln.startswith("- ")
+                        )
+                except Exception:
+                    pass
+
+                chosen_func_hash = compute_functional_body_sha256(chosen_for_dpo, "json")
+                rejected_func_hash = compute_functional_body_sha256(rejected_for_dpo, "json")
             else:
-                rejected_target_clean = _clean_scm_herald_repair_logs(
-                    _strip_archival_scm_headers(att.get("rejected_scm") or ""),
+                raw_rejected_scm = att.get("rejected_scm") or ""
+                if not raw_rejected_scm.strip():
+                    continue
+                chosen_for_dpo, rejected_for_dpo, pair_metrics = _normalize_dpo_scm_pair(
+                    final_target_clean,
+                    raw_rejected_scm,
                     rfc_title=rfc_title,
                     protocol_name=protocol_name_meta,
+                    compiler_diagnostic=diag,
                 )
-            if not rejected_target_clean or rejected_target_clean == final_target_clean:
+                if not chosen_for_dpo or not rejected_for_dpo:
+                    continue
+                chosen_func_hash = compute_functional_body_sha256(chosen_for_dpo, "scm")
+                rejected_func_hash = compute_functional_body_sha256(rejected_for_dpo, "scm")
+                herald_identical = bool(pair_metrics["herald_identical"])
+                comment_delta_chars = int(pair_metrics["comment_delta_chars"])
+                code_diff_lines = int(pair_metrics["code_diff_lines"])
+                is_dh = bool(pair_metrics["is_dh"])
+
+            if not chosen_func_hash or not rejected_func_hash or chosen_func_hash == rejected_func_hash:
                 continue
-            diag = _clean_compiler_diagnostic(
-                att.get("parsed_diagnostic") or att.get("raw_stderr"),
-                fallback="Compiler verification failure",
+            if rejected_func_hash in seen_rejected_hashes:
+                continue
+            seen_rejected_hashes.add(rejected_func_hash)
+
+            leak_audit = audit_think_for_dpo_leakage(
+                thinking_block,
+                chosen_for_dpo,
+                rejected_for_dpo,
+                target_format=fmt,
             )
             dpo_pairs.append(
                 DPOContrastivePair(
@@ -250,8 +349,16 @@ def _build_sft_and_dpo_records(
                     rag_query=att.get("rag_query"),
                     retrieved_chunk_ids=list(att.get("retrieved_chunk_ids", [])),
                     prompt_messages=prompt_messages,
-                    chosen_response=chosen_completion,
-                    rejected_response=f"{thinking_block}\n\n{rejected_target_clean}",
+                    chosen_response=f"{thinking_block}\n\n{chosen_for_dpo}",
+                    rejected_response=f"{thinking_block}\n\n{rejected_for_dpo}",
+                    is_dh=is_dh,
+                    error_category=error_cat,
+                    chosen_body_sha256=chosen_func_hash,
+                    rejected_body_sha256=rejected_func_hash,
+                    herald_identical=herald_identical,
+                    comment_delta_chars=comment_delta_chars,
+                    code_diff_lines=code_diff_lines,
+                    think_chosen_bias=int(leak_audit["think_chosen_bias"]),
                 )
             )
 

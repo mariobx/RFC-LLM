@@ -3,6 +3,7 @@
 import concurrent.futures
 import csv
 import datetime as dt
+import hashlib
 import json
 import re
 import threading
@@ -32,6 +33,10 @@ from rfc_llm.generate_think.llm_synthesizer import (
     get_think_cost_summary,
     reset_think_cost_ledger,
 )
+from rfc_llm.generate_think.split_hygiene import (
+    audit_dataset_hygiene,
+    split_sft_and_dpo_zero_leakage,
+)
 from rfc_llm.generate_think.think_schema import ThinkArtifactBundle
 from rfc_llm.logging_config import get_pipeline_logger
 from rfc_llm.system_config import SYSTEM_CONFIG
@@ -60,6 +65,60 @@ def _set_last_failed_jobs(items: List[Dict[str, Any]]) -> None:
     with _LAST_FAILED_JOBS_LOCK:
         _LAST_FAILED_JOBS.clear()
         _LAST_FAILED_JOBS.extend(dict(item) for item in items)
+
+
+def _split_and_audit_filenames(target_format: str, in_place: bool) -> Dict[str, str]:
+    """Resolves dataset hygiene audit and train/val split filenames for `scm` vs in-place `json`."""
+    fmt = _normalize_target_format(target_format)
+    if fmt == "json" and in_place:
+        return {
+            "audit": "dataset_hygiene_audit_json.json",
+            "sft_train_split": "sft_train_split_json.jsonl",
+            "sft_val_split": "sft_val_split_json.jsonl",
+            "dpo_train_split": "dpo_train_split_json.jsonl",
+            "dpo_val_split": "dpo_val_split_json.jsonl",
+        }
+    return {
+        "audit": "dataset_hygiene_audit.json",
+        "sft_train_split": "sft_train_split.jsonl",
+        "sft_val_split": "sft_val_split.jsonl",
+        "dpo_train_split": "dpo_train_split.jsonl",
+        "dpo_val_split": "dpo_val_split.jsonl",
+    }
+
+
+def _dpo_dedup_key(rec: Dict[str, Any], default_format: str = "scm") -> Tuple[str, str]:
+    """Computes a canonical `(protocol_key, rejected_body_sha256)` deduplication key for DPO rows."""
+    raw_rfc = str(rec.get("rfc_id") or "").strip().lower()
+    if raw_rfc and raw_rfc not in ("unknown rfc", "unknown", "none"):
+        norm_rfc = re.sub(r"\brfc[\s_-]+(\d+)\b", r"rfc\1", raw_rfc)
+        proto_key = re.sub(r"[^a-z0-9]+", "_", norm_rfc).strip("_") or "unknown"
+    else:
+        raw_fallback = str(rec.get("folder_name") or rec.get("protocol_name") or "").strip().lower()
+        proto_key = re.sub(r"[^a-z0-9]+", "_", raw_fallback).strip("_") or "unknown"
+
+    rejected_sha = str(rec.get("rejected_body_sha256") or "").strip()
+    if not rejected_sha:
+        rejected_resp = str(rec.get("rejected_response") or "")
+        if not rejected_resp and isinstance(rec.get("rejected"), list) and rec["rejected"]:
+            rejected_resp = str(rec["rejected"][-1].get("content") or "")
+        rejected_body = (
+            rejected_resp.split("</think>", 1)[1].strip()
+            if "</think>" in rejected_resp
+            else rejected_resp.strip()
+        )
+        rec_fmt = str(rec.get("target_format") or default_format)
+        rejected_sha = (
+            compute_spec_body_sha256(rejected_body, target_format=rec_fmt)
+            or hashlib.sha256(rejected_resp.encode("utf-8")).hexdigest()
+        )
+    return (proto_key, rejected_sha)
+
+
+def _write_jsonl(path: Path, records: List[Dict[str, Any]]) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
 
 
 def generate_think_for_trajectory(
@@ -269,6 +328,9 @@ def process_targets(
     json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
+    val_ratio: float = 0.0,
+    group_families: bool = False,
+    split_seed: int = 42,
 ) -> List[Path]:
     """Processes one or more run directories, `metadata_index.json` files, RFC directories,
     or `*_trajectory.json` files with multi-threaded concurrency, per-protocol fault isolation,
@@ -286,6 +348,8 @@ def process_targets(
 
     fmt = _normalize_target_format(target_format)
     prompt_mode = _normalize_json_system_prompt_mode(json_system_prompt_mode) if fmt == "json" else None
+    if val_ratio < 0.0 or val_ratio >= 1.0:
+        raise ValueError(f"val_ratio must be in [0.0, 1.0), got {val_ratio!r}")
 
     resolved_model_label = model
     if mode != "deterministic" and not resolved_model_label:
@@ -521,20 +585,54 @@ def process_targets(
                 "est_total_tokens": est_total_tokens,
                 "messages": sft_msgs,
             }
-            dpo_recs = [
-                {
-                    "run_id": think_data["run_id"],
-                    "rfc_id": think_data["rfc_id"],
-                    "protocol_name": think_data["protocol_name"],
-                    "target_format": think_data.get("target_format", fmt),
-                    "quality_tier": think_data["quality_tier"],
-                    "folder_name": folder_name,
-                    "chosen": list(pair["prompt_messages"]) + [{"role": "assistant", "content": pair["chosen_response"]}],
-                    "rejected": list(pair["prompt_messages"]) + [{"role": "assistant", "content": pair["rejected_response"]}],
-                    **pair,
-                }
-                for pair in think_data.get("dpo_contrastive_pairs", [])
-            ]
+            rec_fmt = think_data.get("target_format", fmt)
+            rec_algebra = think_data.get("algebra", "basic")
+            rec_is_dh = str(rec_algebra or "").strip().lower() == "diffie-hellman"
+            dpo_recs: List[Dict[str, Any]] = []
+            for pair in think_data.get("dpo_contrastive_pairs", []):
+                chosen_resp = str(pair.get("chosen_response") or "")
+                rejected_resp = str(pair.get("rejected_response") or "")
+                chosen_body = (
+                    chosen_resp.split("</think>", 1)[1].strip()
+                    if "</think>" in chosen_resp
+                    else chosen_resp.strip()
+                )
+                rejected_body = (
+                    rejected_resp.split("</think>", 1)[1].strip()
+                    if "</think>" in rejected_resp
+                    else rejected_resp.strip()
+                )
+                chosen_sha = (
+                    pair.get("chosen_body_sha256")
+                    or spec_body_sha
+                    or compute_spec_body_sha256(chosen_body, target_format=rec_fmt)
+                )
+                rejected_sha = (
+                    pair.get("rejected_body_sha256")
+                    or compute_spec_body_sha256(rejected_body, target_format=rec_fmt)
+                )
+                dpo_recs.append(
+                    {
+                        "run_id": think_data["run_id"],
+                        "rfc_id": think_data["rfc_id"],
+                        "protocol_name": think_data["protocol_name"],
+                        "algebra": rec_algebra,
+                        "target_format": rec_fmt,
+                        "quality_tier": think_data["quality_tier"],
+                        "folder_name": folder_name,
+                        "chosen": list(pair["prompt_messages"]) + [{"role": "assistant", "content": chosen_resp}],
+                        "rejected": list(pair["prompt_messages"]) + [{"role": "assistant", "content": rejected_resp}],
+                        **pair,
+                        "is_dh": pair.get("is_dh") if pair.get("is_dh") is not None else rec_is_dh,
+                        "error_category": pair.get("error_category"),
+                        "chosen_body_sha256": chosen_sha,
+                        "rejected_body_sha256": rejected_sha,
+                        "herald_identical": pair.get("herald_identical"),
+                        "comment_delta_chars": pair.get("comment_delta_chars"),
+                        "code_diff_lines": pair.get("code_diff_lines"),
+                        "think_chosen_bias": pair.get("think_chosen_bias"),
+                    }
+                )
             manifest_row = {
                 "folder_name": folder_name,
                 "rfc_id": think_data["rfc_id"],
@@ -692,14 +790,28 @@ def process_targets(
     sft_records: List[Dict[str, Any]] = []
     dpo_records: List[Dict[str, Any]] = []
     manifest_rows: List[Dict[str, Any]] = []
+    seen_dpo_keys: set = set()
+    dpo_duplicates_dropped = 0
 
     for res in results_ordered:
         if not res:
             continue
         generated_think_files.append(res["think_path"])
         sft_records.append(res["sft_rec"])
-        dpo_records.extend(res["dpo_recs"])
+        for dpo_rec in res["dpo_recs"]:
+            d_key = _dpo_dedup_key(dpo_rec, default_format=fmt)
+            if d_key in seen_dpo_keys:
+                dpo_duplicates_dropped += 1
+                continue
+            seen_dpo_keys.add(d_key)
+            dpo_records.append(dpo_rec)
         manifest_rows.append(res["manifest_row"])
+
+    if dpo_duplicates_dropped:
+        logger.info(
+            "Deduplicated %d global/duplicate DPO contrastive pair(s) by (protocol, rejected_body_sha256)",
+            dpo_duplicates_dropped,
+        )
 
     # Determine export root for MANIFEST.csv, sft_train.jsonl, and dpo_pairs.jsonl
     export_root: Optional[Path] = bundle_root
@@ -717,18 +829,69 @@ def process_targets(
 
     if export_jsonl and export_root and generated_think_files:
         consolidated_names = _artifact_filenames("protocol", target_format=fmt, in_place=in_place)
+        aux_names = _split_and_audit_filenames(target_format=fmt, in_place=in_place)
+
         sft_jsonl_path = export_root / consolidated_names["consolidated_sft"]
-        with open(sft_jsonl_path, "w", encoding="utf-8") as sft_f:
-            for rec in sft_records:
-                sft_f.write(json.dumps(rec) + "\n")
+        _write_jsonl(sft_jsonl_path, sft_records)
         logger.info("Exported %d SFT records to %s", len(sft_records), sft_jsonl_path)
 
         if dpo_records:
             dpo_jsonl_path = export_root / consolidated_names["consolidated_dpo"]
-            with open(dpo_jsonl_path, "w", encoding="utf-8") as dpo_f:
-                for rec in dpo_records:
-                    dpo_f.write(json.dumps(rec) + "\n")
+            _write_jsonl(dpo_jsonl_path, dpo_records)
             logger.info("Exported %d DPO contrastive pairs to %s", len(dpo_records), dpo_jsonl_path)
+
+        if val_ratio > 0.0 and len(sft_records) >= 2:
+            split_result = split_sft_and_dpo_zero_leakage(
+                sft_records=sft_records,
+                dpo_records=dpo_records,
+                val_ratio=val_ratio,
+                seed=split_seed,
+                group_families=group_families,
+            )
+            sft_train_split_path = export_root / aux_names["sft_train_split"]
+            sft_val_split_path = export_root / aux_names["sft_val_split"]
+            _write_jsonl(sft_train_split_path, split_result["sft_train"])
+            _write_jsonl(sft_val_split_path, split_result["sft_val"])
+            logger.info(
+                "Exported zero-leakage SFT splits: %d train -> %s, %d val -> %s",
+                len(split_result["sft_train"]),
+                sft_train_split_path,
+                len(split_result["sft_val"]),
+                sft_val_split_path,
+            )
+
+            if dpo_records:
+                dpo_train_split_path = export_root / aux_names["dpo_train_split"]
+                dpo_val_split_path = export_root / aux_names["dpo_val_split"]
+                _write_jsonl(dpo_train_split_path, split_result["dpo_train"])
+                _write_jsonl(dpo_val_split_path, split_result["dpo_val"])
+                logger.info(
+                    "Exported zero-leakage DPO splits: %d train -> %s, %d val -> %s",
+                    len(split_result["dpo_train"]),
+                    dpo_train_split_path,
+                    len(split_result["dpo_val"]),
+                    dpo_val_split_path,
+                )
+
+            hygiene_audit = audit_dataset_hygiene(
+                sft_records=split_result["sft_train"],
+                dpo_records=split_result["dpo_train"],
+                val_sft_records=split_result["sft_val"],
+                val_dpo_records=split_result["dpo_val"],
+                target_format=fmt,
+            )
+            hygiene_audit["split_summary"] = split_result["split_summary"]
+        else:
+            hygiene_audit = audit_dataset_hygiene(
+                sft_records=sft_records,
+                dpo_records=dpo_records,
+                target_format=fmt,
+            )
+
+        hygiene_audit["dpo_global_duplicates_dropped"] = dpo_duplicates_dropped
+        audit_path = export_root / aux_names["audit"]
+        _atomic_write_json(audit_path, hygiene_audit)
+        logger.info("Exported dataset hygiene audit to %s", audit_path)
 
     cost_summary = get_think_cost_summary()
     _emit({
@@ -763,6 +926,9 @@ def process_run_directory(
     json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
+    val_ratio: float = 0.0,
+    group_families: bool = False,
+    split_seed: int = 42,
 ) -> List[Path]:
     """Processes a timestamped run directory (via `metadata_index.json`), an RFC directory,
     or a single `<protocol>_trajectory.json` file, generating `<protocol>_think*.json` files
@@ -784,4 +950,7 @@ def process_run_directory(
         json_system_prompt_mode=json_system_prompt_mode,
         max_tokens=max_tokens,
         timeout=timeout,
+        val_ratio=val_ratio,
+        group_families=group_families,
+        split_seed=split_seed,
     )
