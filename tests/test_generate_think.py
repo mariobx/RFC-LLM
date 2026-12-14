@@ -278,8 +278,11 @@ def test_process_run_directory_creates_think_json_and_updates_metadata_index(tmp
     assert "(defprotocol test_proto basic ...)" in bundle.sft_messages[2]["content"]
     assert len(bundle.dpo_contrastive_pairs) == 1
     assert bundle.dpo_contrastive_pairs[0].stage == "stage5_roletran"
-    # DPO pairs share identical <think> prefix to avoid length/format reward hacking
-    assert bundle.dpo_contrastive_pairs[0].rejected_response.startswith(bundle.thinking_block)
+    assert bundle.dpo_contrastive_pairs[0].pair_source == "repair_log"
+    # Default DPO pairs are zero-leakage code-only (no hindsight <think> prefix)
+    assert not bundle.dpo_contrastive_pairs[0].rejected_response.startswith("<think>")
+    assert bundle.dpo_contrastive_pairs[0].think_chosen_bias == 0
+    assert bundle.dpo_contrastive_pairs[0].comment_delta_chars == 0
     assert "(defprotocol test_proto basic (defrole init ...))" in bundle.dpo_contrastive_pairs[0].rejected_response
     assert (rfc_dir / "test_proto_train.txt").exists()
     assert (rfc_dir / "test_proto_sft.jsonl").exists()
@@ -773,9 +776,10 @@ def test_json_target_inplace_coexistence_with_scm_and_metadata_index(tmp_path: P
 
     assert len(json_bundle.dpo_contrastive_pairs) == 1
     dpo_pair = json_bundle.dpo_contrastive_pairs[0]
-    assert dpo_pair.rejected_response.startswith(json_bundle.thinking_block)
-    rejected_after_think = dpo_pair.rejected_response.split("</think>", 1)[1].strip()
-    parsed_rejected = json.loads(rejected_after_think)
+    assert not dpo_pair.rejected_response.startswith("<think>")
+    assert dpo_pair.think_chosen_bias == 0
+    assert dpo_pair.comment_delta_chars == 0
+    parsed_rejected = json.loads(dpo_pair.rejected_response)
     assert parsed_rejected["roles"][0]["inputs"] == ["ch"]
 
     # Metadata index preserves both pointers independently
@@ -904,8 +908,8 @@ def test_json_dpo_symmetric_normalization_and_deduplicated_schema(tmp_path: Path
     bundle = ThinkArtifactBundle.model_validate_json(out_path.read_text(encoding="utf-8"))
     assert len(bundle.dpo_contrastive_pairs) == 1
 
-    chosen_json = bundle.sft_messages[2]["content"].split("</think>", 1)[1].strip()
-    rejected_json = bundle.dpo_contrastive_pairs[0].rejected_response.split("</think>", 1)[1].strip()
+    chosen_json = bundle.dpo_contrastive_pairs[0].chosen_response
+    rejected_json = bundle.dpo_contrastive_pairs[0].rejected_response
     chosen_obj = json.loads(chosen_json)
     rejected_obj = json.loads(rejected_json)
 

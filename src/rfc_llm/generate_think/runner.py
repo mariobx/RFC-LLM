@@ -16,6 +16,7 @@ from rfc_llm.generate_think.dataset_builder import (
     _build_sft_and_dpo_records,
     _can_reuse_existing_think,
     _write_companion_training_files,
+    build_dpo_audit_report,
     discover_trajectories,
     materialize_protocol_bundle,
     update_metadata_index_with_think_file,
@@ -73,6 +74,7 @@ def _split_and_audit_filenames(target_format: str, in_place: bool) -> Dict[str, 
     if fmt == "json" and in_place:
         return {
             "audit": "dataset_hygiene_audit_json.json",
+            "dpo_audit": "dpo_audit_report_json.json",
             "sft_train_split": "sft_train_split_json.jsonl",
             "sft_val_split": "sft_val_split_json.jsonl",
             "dpo_train_split": "dpo_train_split_json.jsonl",
@@ -80,6 +82,7 @@ def _split_and_audit_filenames(target_format: str, in_place: bool) -> Dict[str, 
         }
     return {
         "audit": "dataset_hygiene_audit.json",
+        "dpo_audit": "dpo_audit_report.json",
         "sft_train_split": "sft_train_split.jsonl",
         "sft_val_split": "sft_val_split.jsonl",
         "dpo_train_split": "dpo_train_split.jsonl",
@@ -132,6 +135,9 @@ def generate_think_for_trajectory(
     json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
+    include_mutant_dpo: bool = False,
+    max_mutants_per_protocol: int = 4,
+    dpo_include_think: bool = False,
 ) -> Path:
     """Reads `<protocol>_trajectory.json`, synthesizes `<think>` tokens, writes `<protocol>_think*.json`
     (plus companion `_train.txt`, `_sft.jsonl`, and in JSON mode `<protocol>_spec.json`) into `output_dir`
@@ -245,6 +251,9 @@ def generate_think_for_trajectory(
         thinking_block,
         target_format=fmt,
         json_system_prompt_mode=prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE,
+        dpo_include_think=dpo_include_think,
+        include_mutant_dpo=include_mutant_dpo,
+        max_mutants_per_protocol=max_mutants_per_protocol,
     )
 
     rfc_meta = trajectory_data.get("rfc_metadata", {})
@@ -331,6 +340,9 @@ def process_targets(
     val_ratio: float = 0.0,
     group_families: bool = False,
     split_seed: int = 42,
+    include_mutant_dpo: bool = False,
+    max_mutants_per_protocol: int = 4,
+    dpo_include_think: bool = False,
 ) -> List[Path]:
     """Processes one or more run directories, `metadata_index.json` files, RFC directories,
     or `*_trajectory.json` files with multi-threaded concurrency, per-protocol fault isolation,
@@ -506,6 +518,12 @@ def process_targets(
                     folder_name=folder_name,
                     target_format=fmt,
                 )
+                dpo_extra_kwargs: Dict[str, Any] = {}
+                if include_mutant_dpo:
+                    dpo_extra_kwargs["include_mutant_dpo"] = True
+                    dpo_extra_kwargs["max_mutants_per_protocol"] = max_mutants_per_protocol
+                if dpo_include_think:
+                    dpo_extra_kwargs["dpo_include_think"] = True
                 think_path = _facade.generate_think_for_trajectory(
                     trajectory_json_path=traj_path,
                     model=model,
@@ -517,6 +535,7 @@ def process_targets(
                     json_system_prompt_mode=prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE,
                     max_tokens=max_tokens,
                     timeout=timeout,
+                    **dpo_extra_kwargs,
                 )
                 effective_dir = dest_dir
                 active_names = bundle_names
@@ -529,6 +548,12 @@ def process_targets(
                     target_format=fmt,
                     json_system_prompt_mode=prompt_mode,
                 )
+                dpo_extra_kwargs = {}
+                if include_mutant_dpo:
+                    dpo_extra_kwargs["include_mutant_dpo"] = True
+                    dpo_extra_kwargs["max_mutants_per_protocol"] = max_mutants_per_protocol
+                if dpo_include_think:
+                    dpo_extra_kwargs["dpo_include_think"] = True
                 with index_lock:
                     think_path = _facade.generate_think_for_trajectory(
                         trajectory_json_path=traj_path,
@@ -540,6 +565,7 @@ def process_targets(
                         json_system_prompt_mode=prompt_mode or DEFAULT_JSON_SYSTEM_PROMPT_MODE,
                         max_tokens=max_tokens,
                         timeout=timeout,
+                        **dpo_extra_kwargs,
                     )
                 effective_dir = rfc_dir
                 active_names = inplace_names
@@ -893,6 +919,18 @@ def process_targets(
         _atomic_write_json(audit_path, hygiene_audit)
         logger.info("Exported dataset hygiene audit to %s", audit_path)
 
+        dpo_audit = build_dpo_audit_report(dpo_records, target_format=fmt)
+        dpo_audit["dpo_global_duplicates_dropped"] = dpo_duplicates_dropped
+        dpo_audit_path = export_root / aux_names["dpo_audit"]
+        _atomic_write_json(dpo_audit_path, dpo_audit)
+        logger.info(
+            "Exported DPO anti-cheating audit (passed=%s, pairs=%d, by_source=%s) to %s",
+            dpo_audit["audit_passed"],
+            dpo_audit["total_pairs"],
+            dpo_audit["by_pair_source"],
+            dpo_audit_path,
+        )
+
     cost_summary = get_think_cost_summary()
     _emit({
         "type": "batch_completed",
@@ -929,6 +967,9 @@ def process_run_directory(
     val_ratio: float = 0.0,
     group_families: bool = False,
     split_seed: int = 42,
+    include_mutant_dpo: bool = False,
+    max_mutants_per_protocol: int = 4,
+    dpo_include_think: bool = False,
 ) -> List[Path]:
     """Processes a timestamped run directory (via `metadata_index.json`), an RFC directory,
     or a single `<protocol>_trajectory.json` file, generating `<protocol>_think*.json` files
@@ -953,4 +994,7 @@ def process_run_directory(
         val_ratio=val_ratio,
         group_families=group_families,
         split_seed=split_seed,
+        include_mutant_dpo=include_mutant_dpo,
+        max_mutants_per_protocol=max_mutants_per_protocol,
+        dpo_include_think=dpo_include_think,
     )

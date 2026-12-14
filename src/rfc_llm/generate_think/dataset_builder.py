@@ -18,10 +18,12 @@ from rfc_llm.generate_think.hygiene import (
     _clean_scm_herald_repair_logs,
     _clean_spec_slice,
     _ensure_dh_herald_consistency,
+    _extract_herald_form,
     _normalize_dpo_scm_pair,
     _normalize_json_system_prompt_mode,
     _normalize_target_format,
     _serialize_protocol_ast_json,
+    _strip_all_scm_comments,
     _strip_archival_scm_headers,
     _strip_json_comment_and_herald_fields,
     _strip_repair_meta_comments_scm,
@@ -29,17 +31,22 @@ from rfc_llm.generate_think.hygiene import (
     classify_compiler_error,
     compute_functional_body_sha256,
 )
+from rfc_llm.generate_think.mutant_dpo_generator import generate_compiler_verified_mutant_dpo_pairs
 from rfc_llm.generate_think.think_schema import DPOContrastivePair, ThinkArtifactBundle
 from rfc_llm.intermediate_representation.cpsa_grammar import CPSA_TERM_JSON_SCHEMA
 from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
 from rfc_llm.logging_config import get_pipeline_logger
 from rfc_llm.prompt_loader import PROMPT_PROTOCOL_EXTRACTION, load_prompt
+from rfc_llm.verification_engine.crypto_regression_guard import audit_ast_dict_crypto_regression
 
 __all__ = [
     "TIER_RANK",
     "SFT_SYSTEM_PROMPT",
     "SFT_JSON_COMPACT_SYSTEM_PROMPT",
+    "DPO_CODE_ONLY_SCM_SYSTEM_PROMPT",
+    "DPO_CODE_ONLY_JSON_SYSTEM_PROMPT",
     "build_json_sft_system_prompt",
+    "build_dpo_audit_report",
     "discover_trajectories",
     "update_metadata_index_with_think_file",
     "materialize_protocol_bundle",
@@ -86,6 +93,20 @@ SFT_JSON_COMPACT_SYSTEM_PROMPT: str = (
     "unique_generated, listeners, facts). After </think>, emit ONLY a raw, valid, pretty-printed "
     "CPSAProtocolSpecification JSON object (omitting null and empty-default fields, with a concise "
     "protocol title in herald_comment if included, no markdown fences, and no raw Lisp .scm code)."
+)
+
+DPO_CODE_ONLY_SCM_SYSTEM_PROMPT: str = (
+    "You are a formal methods expert specializing in MITRE CPSA 4.4.9. "
+    "Given a cryptographic protocol specification, emit ONLY a formally verifiable MITRE CPSA 4.4.9 "
+    "Scheme (.scm) specification starting with `(herald ...)` and containing `(defprotocol ...)` "
+    "and `(defskeleton ...)` forms strictly faithful to the specification."
+)
+
+DPO_CODE_ONLY_JSON_SYSTEM_PROMPT: str = (
+    "You are a formal methods expert specializing in MITRE CPSA 4.4.9 and RFC-LLM's "
+    "CPSAProtocolSpecification JSON Intermediate Representation. "
+    "Given a cryptographic protocol specification, emit ONLY a raw, valid, pretty-printed "
+    "CPSAProtocolSpecification JSON object strictly faithful to the specification (no markdown fences)."
 )
 
 
@@ -155,15 +176,78 @@ def build_json_sft_system_prompt(json_system_prompt_mode: str = DEFAULT_JSON_SYS
     )
 
 
+def build_dpo_audit_report(
+    dpo_records: List[Dict[str, Any]],
+    target_format: str = "scm",
+) -> Dict[str, Any]:
+    """Produces `dpo_audit_report.json` verifying zero reward-hacking shortcuts across every DPO pair."""
+    fmt = _normalize_target_format(target_format)
+    by_source: Dict[str, int] = {}
+    by_category: Dict[str, int] = {}
+    nonzero_comment_delta = 0
+    positive_think_bias = 0
+    invalid_herald_asymmetry = 0
+    missing_herald_count = 0
+
+    for rec in dpo_records:
+        src = str(rec.get("pair_source") or "repair_log")
+        by_source[src] = by_source.get(src, 0) + 1
+        cat = str(rec.get("error_category") or "other")
+        by_category[cat] = by_category.get(cat, 0) + 1
+
+        if int(rec.get("comment_delta_chars") or 0) != 0:
+            nonzero_comment_delta += 1
+        if int(rec.get("think_chosen_bias") or 0) > 0:
+            positive_think_bias += 1
+        if rec.get("herald_identical") is False and cat not in ("dh_herald", "timeout_snowball"):
+            invalid_herald_asymmetry += 1
+
+        if fmt == "scm":
+            chosen_txt = str(rec.get("chosen_response") or "")
+            if "</think>" in chosen_txt:
+                chosen_txt = chosen_txt.split("</think>", 1)[1].strip()
+            if _extract_herald_form(chosen_txt) is None:
+                missing_herald_count += 1
+
+    audit_passed = (
+        nonzero_comment_delta == 0
+        and positive_think_bias == 0
+        and invalid_herald_asymmetry == 0
+        and missing_herald_count == 0
+    )
+    return {
+        "target_format": fmt,
+        "total_pairs": len(dpo_records),
+        "by_pair_source": by_source,
+        "by_error_category": by_category,
+        "nonzero_comment_delta_count": nonzero_comment_delta,
+        "positive_think_bias_count": positive_think_bias,
+        "invalid_herald_asymmetry_count": invalid_herald_asymmetry,
+        "missing_herald_count": missing_herald_count,
+        "all_heralds_present": missing_herald_count == 0,
+        "audit_passed": audit_passed,
+    }
+
+
 def _build_sft_and_dpo_records(
     trajectory_data: Dict[str, Any],
     thinking_block: str,
     target_format: str = "scm",
     json_system_prompt_mode: str = DEFAULT_JSON_SYSTEM_PROMPT_MODE,
+    *,
+    dpo_include_think: bool = False,
+    include_mutant_dpo: bool = False,
+    max_mutants_per_protocol: int = 4,
 ) -> Tuple[List[Dict[str, str]], List[DPOContrastivePair]]:
-    """Constructs the clean 3-turn SFT chat payload (free of post-hoc solver headers and scraper noise)
-    and compiler-verified DPO contrastive pairs sharing identical `<think>` prefixes and symmetric
-    target serialization to prevent length/format/schema-key reward hacking.
+    """Constructs the clean 3-turn SFT chat payload (with `<think>`) and zero-shortcut
+    compiler-verified DPO contrastive pairs (`repair_log` + optional `compiler_mutant`).
+
+    Anti-cheating guarantees on DPO pairs:
+    1. Heralds are ALWAYS preserved intact (mirrored on non-snowball/non-dh_herald errors; real diff kept on dh_herald/timeout_snowball).
+    2. Non-functional comments/prose are stripped symmetrically on both sides (`comment_delta_chars == 0`).
+    3. Any repair-log pair where `chosen` is cryptographically weaker than `rejected` is HARD-DROPPED.
+    4. Code-only zero-leakage DPO completions by default (`dpo_include_think=False`, `think_chosen_bias == 0`);
+       when `dpo_include_think=True`, any pair with `think_chosen_bias > 0` is HARD-DROPPED.
     """
     fmt = _normalize_target_format(target_format)
     rfc_meta = trajectory_data.get("rfc_metadata", {})
@@ -200,11 +284,13 @@ def _build_sft_and_dpo_records(
             for_dpo=True,
         )
         system_prompt = build_json_sft_system_prompt(json_system_prompt_mode)
+        dpo_system_prompt = system_prompt if dpo_include_think else DPO_CODE_ONLY_JSON_SYSTEM_PROMPT
         user_message = (
             f"Synthesize a formally verified MITRE CPSA 4.4.9 CPSAProtocolSpecification JSON specification "
             f"for {rfc_id} ({rfc_title}) from the following protocol specification:\n\n{verbatim_slice}"
         )
     else:
+        final_ast = final_out.get("final_ast") or trajectory_data.get("stage2_initial_extraction", {}).get("initial_ast")
         raw_final_scm = (
             final_out.get("final_scm_with_header")
             or trajectory_data.get("stage2_initial_extraction", {}).get("initial_scm")
@@ -219,6 +305,7 @@ def _build_sft_and_dpo_records(
         final_target_clean = _strip_repair_meta_comments_scm(final_target_clean)
         final_target_clean = _ensure_dh_herald_consistency(final_target_clean)
         system_prompt = SFT_SYSTEM_PROMPT
+        dpo_system_prompt = system_prompt if dpo_include_think else DPO_CODE_ONLY_SCM_SYSTEM_PROMPT
         user_message = (
             f"Synthesize a formally verified MITRE CPSA 4.4.9 specification for {rfc_id} ({rfc_title}) "
             f"from the following protocol specification:\n\n{verbatim_slice}"
@@ -226,11 +313,15 @@ def _build_sft_and_dpo_records(
 
     chosen_completion = f"{thinking_block}\n\n{final_target_clean}"
 
-    prompt_messages = [
+    sft_prompt_messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_message},
     ]
-    sft_messages = prompt_messages + [
+    dpo_prompt_messages = [
+        {"role": "system", "content": dpo_system_prompt},
+        {"role": "user", "content": user_message},
+    ]
+    sft_messages = sft_prompt_messages + [
         {"role": "assistant", "content": chosen_completion},
     ]
 
@@ -250,15 +341,31 @@ def _build_sft_and_dpo_records(
     ):
         stage_obj = trajectory_data.get(stage_key, {})
         for att in stage_obj.get("repair_attempts", []):
+            # Anti-cheating gate 1: never admit pairs from crypto-regressed repair trajectories
+            if att.get("crypto_regression_rejected"):
+                continue
             diag = _clean_compiler_diagnostic(
                 att.get("parsed_diagnostic") or att.get("raw_stderr"),
                 fallback="Compiler verification failure",
             )
             error_cat = classify_compiler_error(diag, stage=stage_label)
+            if isinstance(att.get("rejected_ast"), dict) and isinstance(final_ast, dict):
+                reg_check = audit_ast_dict_crypto_regression(
+                    att.get("rejected_ast"),
+                    final_ast,
+                    compiler_diagnostic=diag,
+                )
+                if not reg_check.passed:
+                    logger.info(
+                        "Dropping crypto-regressed DPO pair for %s (%s attempt #%s): %s",
+                        rfc_id,
+                        stage_label,
+                        att.get("attempt_number"),
+                        "; ".join(reg_check.violations),
+                    )
+                    continue
 
             if fmt == "json":
-                # Validate & normalize chosen and rejected ASTs with for_dpo=True (no herald_options)
-                # and harmonize herald_comment identically so DPO pairs never diverge on herald metadata.
                 chosen_for_dpo = chosen_json_dpo_base
                 rejected_for_dpo = _serialize_protocol_ast_json(
                     att.get("rejected_ast"),
@@ -274,6 +381,7 @@ def _build_sft_and_dpo_records(
                 comment_delta_chars = 0
                 code_diff_lines = 0
                 is_dh = str(rfc_meta.get("algebra", "basic")).lower() == "diffie-hellman"
+                preserve_herald_diff = error_cat in ("dh_herald", "timeout_snowball")
                 try:
                     chosen_obj = json.loads(chosen_for_dpo)
                     rejected_obj = json.loads(rejected_for_dpo)
@@ -282,6 +390,12 @@ def _build_sft_and_dpo_records(
                             rejected_obj["herald_comment"] = chosen_obj["herald_comment"]
                         else:
                             rejected_obj.pop("herald_comment", None)
+                        if not preserve_herald_diff:
+                            # Mirror chosen's executable herald_options onto rejected (keeps herald intact AND symmetric!)
+                            if "herald_options" in chosen_obj:
+                                rejected_obj["herald_options"] = copy.deepcopy(chosen_obj["herald_options"])
+                            else:
+                                rejected_obj.pop("herald_options", None)
                         rejected_for_dpo = json.dumps(rejected_obj, indent=2, ensure_ascii=False)
                         herald_identical = (
                             chosen_obj.get("herald_comment") == rejected_obj.get("herald_comment")
@@ -333,24 +447,42 @@ def _build_sft_and_dpo_records(
                 continue
             if rejected_func_hash in seen_rejected_hashes:
                 continue
-            seen_rejected_hashes.add(rejected_func_hash)
 
-            leak_audit = audit_think_for_dpo_leakage(
-                thinking_block,
-                chosen_for_dpo,
-                rejected_for_dpo,
-                target_format=fmt,
-            )
+            if dpo_include_think:
+                leak_audit = audit_think_for_dpo_leakage(
+                    thinking_block,
+                    chosen_for_dpo,
+                    rejected_for_dpo,
+                    target_format=fmt,
+                )
+                think_bias = int(leak_audit["think_chosen_bias"])
+                if think_bias > 0:
+                    logger.info(
+                        "Dropping DPO pair with positive <think> chosen-identifier leakage bias (+%d) for %s",
+                        think_bias,
+                        rfc_id,
+                    )
+                    continue
+                chosen_resp_str = f"{thinking_block}\n\n{chosen_for_dpo}"
+                rejected_resp_str = f"{thinking_block}\n\n{rejected_for_dpo}"
+            else:
+                think_bias = 0
+                chosen_resp_str = chosen_for_dpo
+                rejected_resp_str = rejected_for_dpo
+
+            seen_rejected_hashes.add(rejected_func_hash)
             dpo_pairs.append(
                 DPOContrastivePair(
                     stage=stage_label,
                     attempt_number=int(att.get("attempt_number", 1)),
+                    pair_source="repair_log",
+                    mutation_type=None,
                     compiler_diagnostic=diag,
                     rag_query=att.get("rag_query"),
                     retrieved_chunk_ids=list(att.get("retrieved_chunk_ids", [])),
-                    prompt_messages=prompt_messages,
-                    chosen_response=f"{thinking_block}\n\n{chosen_for_dpo}",
-                    rejected_response=f"{thinking_block}\n\n{rejected_for_dpo}",
+                    prompt_messages=dpo_prompt_messages,
+                    chosen_response=chosen_resp_str,
+                    rejected_response=rejected_resp_str,
                     is_dh=is_dh,
                     error_category=error_cat,
                     chosen_body_sha256=chosen_func_hash,
@@ -358,9 +490,50 @@ def _build_sft_and_dpo_records(
                     herald_identical=herald_identical,
                     comment_delta_chars=comment_delta_chars,
                     code_diff_lines=code_diff_lines,
-                    think_chosen_bias=int(leak_audit["think_chosen_bias"]),
+                    think_chosen_bias=think_bias,
                 )
             )
+
+    # Optionally synthesize compiler-verified single-defect minimal-mutant DPO pairs
+    if include_mutant_dpo and max_mutants_per_protocol > 0:
+        qa_block = trajectory_data.get("quality_assessment", {})
+        severe_defects = {
+            "DEAD_PARTICIPANT_POV",
+            "VACUOUS_SECRECY_PROOF",
+            "CRYPTO_REGRESSION_DETECTED",
+            "NO_CRYPTOGRAPHIC_PRIMITIVES",
+            "PRESEEDED_MULTI_STRAND_NO_PROGRESS",
+        }
+        has_severe_defect = bool(set(qa_block.get("modeling_defects") or []) & severe_defects)
+        if not has_severe_defect:
+            mutant_chosen_base = (
+                chosen_json_dpo_base
+                if fmt == "json"
+                else _strip_all_scm_comments(final_target_clean).strip()
+            )
+            mutant_pairs = generate_compiler_verified_mutant_dpo_pairs(
+                prompt_messages=dpo_prompt_messages,
+                chosen_target=mutant_chosen_base,
+                target_format=fmt,
+                chosen_ast=json.loads(chosen_json_dpo_base) if (fmt == "json" and chosen_json_dpo_base) else None,
+                max_mutants=max_mutants_per_protocol,
+                existing_rejected_hashes=seen_rejected_hashes,
+            )
+            for mp in mutant_pairs:
+                if dpo_include_think:
+                    leak_audit = audit_think_for_dpo_leakage(
+                        thinking_block,
+                        mp.chosen_response,
+                        mp.rejected_response,
+                        target_format=fmt,
+                    )
+                    if int(leak_audit["think_chosen_bias"]) > 0:
+                        continue
+                    mp.chosen_response = f"{thinking_block}\n\n{mp.chosen_response}"
+                    mp.rejected_response = f"{thinking_block}\n\n{mp.rejected_response}"
+                    mp.think_chosen_bias = int(leak_audit["think_chosen_bias"])
+                seen_rejected_hashes.add(mp.rejected_body_sha256)
+                dpo_pairs.append(mp)
 
     return sft_messages, dpo_pairs
 
