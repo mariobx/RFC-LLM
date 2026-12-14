@@ -14,6 +14,11 @@ from rfc_llm.verification_engine.compiler_diagnostic_repair import (
     formulate_rag_diagnostic_query,
     repair_protocol_specification,
 )
+from rfc_llm.verification_engine.crypto_regression_guard import (
+    CryptoRegressionReport,
+    audit_ast_dict_crypto_regression,
+    audit_repair_crypto_regression,
+)
 from rfc_llm.verification_engine.mitre_build_orchestrator import (
     CPSABuildArtifacts,
     CPSABuildError,
@@ -56,6 +61,9 @@ __all__ = [
     "fallback_sanitize_diagnostic_query",
     "formulate_rag_diagnostic_query",
     "repair_protocol_specification",
+    "CryptoRegressionReport",
+    "audit_repair_crypto_regression",
+    "audit_ast_dict_crypto_regression",
     "SNOWBALL_HERALD_PORTFOLIO",
     "generate_snowball_autopsy_report",
     "inject_herald_options_into_scm",

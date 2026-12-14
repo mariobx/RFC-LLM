@@ -832,65 +832,74 @@ def test_cpsa_toolchain_preflight_verification(monkeypatch, tmp_path: Path):
 
 
 def test_deterministic_ast_prenormalizer_quotes_tags_infers_names_and_inputs(tmp_path: Path):
-    """Verify integer constants, undeclared string tags, implied ltk/pubk names, and roletran inputs auto-normalize."""
+    """Verify integer constants, undeclared string tags, and implied ltk/pubk names normalize while missing keys are NOT silently auto-injected into inputs."""
     from rfc_llm.code_generation.cpsa_scheme_emitter import emit_cpsa_scheme
     from rfc_llm.verification_engine.roletran_executability_gate import verify_role_executability
 
-    spec = CPSAProtocolSpecification(
-        protocol_name="sake_like_proto",
-        message_algebra="basic",
-        roles=[
-            CPSAProtocolRole(
-                role_name="Server",
-                variables=[
-                    CPSAVariableDeclaration(name="ch", sort=CPSASortEnum.CHAN),
-                    CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
-                    CPSAVariableDeclaration(name="rand_p", sort=CPSASortEnum.DATA),
-                ],
-                trace=[
-                    CPSATraceEvent(
-                        direction="send",
-                        channel="ch",
-                        # 1 is an integer constant, "SAKE_CHALLENGE" is an undeclared tag,
-                        # and server_id / peer_id are implied 'name' variables from ltk
-                        message_term=["cat", 1, "SAKE_CHALLENGE", "rand_s"],
-                    ),
-                    CPSATraceEvent(
-                        direction="recv",
-                        channel="ch",
-                        message_term=[
-                            "cat",
-                            2,
-                            "SAKE_CONFIRM",
-                            "rand_p",
-                            ["hash", 2, "rand_s", "rand_p", ["ltk", "server_id", "peer_id"]],
-                        ],
-                    ),
-                ],
-                unique_originating=["rand_s"],
-                inputs=["ch"],
-            )
-        ],
-        skeletons=[
-            CPSAPreskeleton(
-                protocol_name="sake_like_proto",
-                variables=[
-                    CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
-                ],
-                strands=[
-                    CPSAStrandInstance(role_name="Server", variable_bindings={"rand_s": "rand_s"}),
-                ],
-                non_originating=[["ltk", "server_id", "peer_id"]],
-            )
-        ],
-    )
+    def _build_spec(role_inputs):
+        return CPSAProtocolSpecification(
+            protocol_name="sake_like_proto",
+            message_algebra="basic",
+            roles=[
+                CPSAProtocolRole(
+                    role_name="Server",
+                    variables=[
+                        CPSAVariableDeclaration(name="ch", sort=CPSASortEnum.CHAN),
+                        CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
+                        CPSAVariableDeclaration(name="rand_p", sort=CPSASortEnum.DATA),
+                    ],
+                    trace=[
+                        CPSATraceEvent(
+                            direction="send",
+                            channel="ch",
+                            # 1 is an integer constant, "SAKE_CHALLENGE" is an undeclared tag,
+                            # and server_id / peer_id are implied 'name' variables from ltk
+                            message_term=["cat", 1, "SAKE_CHALLENGE", "rand_s"],
+                        ),
+                        CPSATraceEvent(
+                            direction="recv",
+                            channel="ch",
+                            message_term=[
+                                "cat",
+                                2,
+                                "SAKE_CONFIRM",
+                                "rand_p",
+                                ["hash", 2, "rand_s", "rand_p", ["ltk", "server_id", "peer_id"]],
+                            ],
+                        ),
+                    ],
+                    unique_originating=["rand_s"],
+                    inputs=role_inputs,
+                )
+            ],
+            skeletons=[
+                CPSAPreskeleton(
+                    protocol_name="sake_like_proto",
+                    variables=[
+                        CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
+                    ],
+                    strands=[
+                        CPSAStrandInstance(role_name="Server", variable_bindings={"rand_s": "rand_s"}),
+                    ],
+                    non_originating=[["ltk", "server_id", "peer_id"]],
+                )
+            ],
+        )
 
-    scm_path = emit_cpsa_scheme(spec, tmp_path)
+    # 1. Omitting (ltk server_id peer_id) from inputs MUST NOT silently auto-inject the secret key
+    missing_key_scm = emit_cpsa_scheme(_build_spec(["ch"]), tmp_path / "missing_key")
+    missing_key_text = missing_key_scm.read_text(encoding="utf-8")
+    assert "(inputs ch)" in missing_key_text
+    assert not verify_role_executability(missing_key_scm).is_executable
+
+    # 2. Explicitly declaring (ltk server_id peer_id) in inputs passes roletran cleanly
+    spec = _build_spec(["ch", ["ltk", "server_id", "peer_id"]])
+    scm_path = emit_cpsa_scheme(spec, tmp_path / "explicit_key")
     scm_text = scm_path.read_text(encoding="utf-8")
     assert '"1"' in scm_text
     assert '"SAKE_CHALLENGE"' in scm_text
     assert "server_id peer_id name" in scm_text
-    assert "(ltk server_id peer_id)" in scm_text
+    assert "(inputs ch (ltk server_id peer_id))" in scm_text
 
     rt_res = verify_role_executability(scm_path)
     assert rt_res.is_executable, f"Expected roletran PASS, got: {rt_res.raw_stderr}"

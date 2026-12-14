@@ -3,10 +3,11 @@ You are given a failing CPSAProtocolSpecification, the verbatim RFC exchange tex
 
 Your task is to identify the precise defect causing the compiler or solver failure and return a corrected CPSAProtocolSpecification that remains strictly 1-to-1 with the Verbatim RFC Exchange Specification.
 
-STRICT 1-TO-1 RFC FIDELITY DURING REPAIR (ZERO HALLUCINATION):
+STRICT 1-TO-1 RFC FIDELITY & ANTI-WEAKENING GUARDRAIL DURING REPAIR (ZERO CHEATING):
 - NEVER invent fictional protocol messages, fake nonces, fake keys, or non-RFC roles to silence a compiler error.
-- NEVER delete real RFC handshake flights or collapse a multi-message RFC exchange into a 1-line stub.
-- NEVER strip out `non_originating` keys, `["enc", ...]` encryption wrappers, or legitimate `deflistener` secrecy skeletons just to silence a `Skeleton not well formed` error! Stripping `non_originating` or `["enc", ...]` allows the Dolev-Yao adversary to forge the entire protocol in a trivial 1-strand shape (`TRIVIAL_SINGLE_STRAND`).
+- NEVER delete real RFC handshake flights, drop roles, or drop POV / secrecy listener skeletons to silence an error.
+- NEVER strip out `non_originating` keys, `unique_originating`/`unique_generated` freshness terms, `["enc", ...]`, `["hash", ...]`, or `["exp", ...]` operations just to satisfy `cpsa4roletran` or `cpsa4`! An automated anti-weakening guardrail will HARD-REJECT any patch that weakens crypto or freshness assumptions.
+- NEVER put another principal's asymmetric private key (`["privk", peer]` / `["invk", k]`) or another role's fresh `uniq-orig` nonce into a role's `inputs`! If a forwarding role receives a signed/encrypted token it does not sign/decrypt, model that token as an opaque `mesg` variable (and pass that opaque `mesg` into `["hash", opaque_token]` rather than downgrading to `["hash", inner_atom]`).
 - Every variable, role, and trace event in your repaired specification MUST remain grounded 1-to-1 in the provided Verbatim RFC Exchange Specification.
 
 Common Diagnostics & Fixes:

@@ -16,7 +16,6 @@ from rfc_llm.intermediate_representation.algebraic_sorts import (
 )
 from rfc_llm.intermediate_representation.cpsa_grammar import (
     CPSA_ALL_OPERATORS,
-    CPSA_KEY_CONSTRUCTOR_OPERATORS,
     CPSATraceAction,
 )
 from rfc_llm.intermediate_representation.term_normalizer import (
@@ -24,7 +23,6 @@ from rfc_llm.intermediate_representation.term_normalizer import (
     _FORBIDDEN_IN_EVENT,
     _FORBIDDEN_IN_ROLE,
     _collect_implied_variable_sorts,
-    _invert_cpsa_key,
     _is_quoted_tag_literal,
     _is_valid_roletran_input_term,
     _validate_no_mesg_encryption_key,
@@ -370,20 +368,16 @@ class CPSAProtocolRole(BaseModel):
         if self.facts:
             role_form.append(["facts"] + self.facts)
 
-        # Deterministic cpsa4roletran procedural inputs synthesis:
+        # Honest MITRE cpsa4roletran procedural inputs sanitization (per 02_Role_Translations_Manual.md):
         # 1. Every input/output variable must occur in trace.
-        # 2. All trace channels and locations must be included in inputs.
+        # 2. Only structural trace channels (chan) and memory locations (locn) are auto-prepended.
         # 3. No uniq-orig or uniq-gen value may appear in inputs (cpsa4roletran.md).
         # 4. Each input must be a basic value or channel/locn (no compound cat/enc/hash).
-        # 5. Any variable or key constructor needed before being bound by recv/load must be in inputs.
+        # 5. NEVER silently auto-inject undeclared private keys, shared keys, nonces, or hash preimages:
+        #    let MITRE `cpsa4roletran` catch missing ownership/executability defects honestly.
         orig_set = {str(t) for t in (valid_uniq_orig + valid_uniq_gen)}
-        non_orig_set = {str(t) for t in (valid_non_orig + valid_pen_non_orig)}
 
         valid_inputs: List[Any] = []
-        known_vars: Set[str] = {
-            t for t in (valid_uniq_orig + valid_uniq_gen) if isinstance(t, str)
-        } | set(used_channels) | set(used_locations)
-
         for chan_name in used_channels:
             if chan_name not in valid_inputs:
                 valid_inputs.append(chan_name)
@@ -391,7 +385,7 @@ class CPSAProtocolRole(BaseModel):
             if loc_name not in valid_inputs and loc_name not in orig_set:
                 valid_inputs.append(loc_name)
 
-        def _add_required_input(candidate: Any) -> None:
+        def _add_declared_input(candidate: Any) -> None:
             if _is_quoted_tag_literal(candidate):
                 return
             if str(candidate) in orig_set:
@@ -402,8 +396,6 @@ class CPSAProtocolRole(BaseModel):
                 return
             if candidate not in valid_inputs:
                 valid_inputs.append(candidate)
-            if isinstance(candidate, str):
-                known_vars.add(candidate)
 
         for input_term in self.inputs:
             normalized_input = normalize_cpsa_term(
@@ -413,75 +405,7 @@ class CPSAProtocolRole(BaseModel):
                 declared_vars=declared_vars,
                 quote_undeclared=True,
             )
-            _add_required_input(normalized_input)
-
-        def _require_buildable(term: Any) -> None:
-            if isinstance(term, str):
-                if not _is_quoted_tag_literal(term) and term in declared_sanitized and term not in known_vars:
-                    _add_required_input(term)
-            elif isinstance(term, list) and term:
-                op = term[0]
-                if op in CPSA_KEY_CONSTRUCTOR_OPERATORS:
-                    _add_required_input(term)
-                else:
-                    for sub in term[1:]:
-                        _require_buildable(sub)
-
-        def _process_recv_term(term: Any) -> None:
-            if isinstance(term, str):
-                if not _is_quoted_tag_literal(term) and term in declared_sanitized:
-                    known_vars.add(term)
-            elif isinstance(term, list) and term:
-                op = term[0]
-                if op == "cat":
-                    for sub in term[1:]:
-                        _process_recv_term(sub)
-                elif op == "enc" and len(term) >= 2:
-                    key_term = term[-1]
-                    dec_key = _invert_cpsa_key(key_term, akey_vars)
-                    payload_tokens: Set[str] = set()
-                    for p in term[1:-1]:
-                        extract_term_tokens(p, payload_tokens)
-                    payload_vars = {
-                        t
-                        for t in (payload_tokens - reserved_operators)
-                        if not _is_quoted_tag_literal(t) and t in declared_sanitized
-                    }
-                    has_unbound_payload = bool(payload_vars - known_vars)
-                    if _is_valid_roletran_input_term(dec_key):
-                        is_unprovided_invk = isinstance(dec_key, list) and dec_key and dec_key[0] == "invk"
-                        is_peer_secret_key = (
-                            isinstance(dec_key, list)
-                            and dec_key
-                            and dec_key[0] in ("privk", "invk")
-                            and str(dec_key) in non_orig_set
-                            and not has_unbound_payload
-                        )
-                        if not is_peer_secret_key and not is_unprovided_invk:
-                            if isinstance(dec_key, str):
-                                if dec_key not in known_vars:
-                                    _add_required_input(dec_key)
-                            else:
-                                _add_required_input(dec_key)
-                    else:
-                        _require_buildable(dec_key)
-                    for p in term[1:-1]:
-                        _process_recv_term(p)
-                elif op in CPSA_KEY_CONSTRUCTOR_OPERATORS:
-                    _add_required_input(term)
-                else:
-                    for sub in term[1:]:
-                        _require_buildable(sub)
-
-        for event_sexpr in normalized_events:
-            if len(event_sexpr) < 2:
-                continue
-            ev_dir = event_sexpr[0]
-            ev_msg = event_sexpr[-1]
-            if ev_dir in ("send", "stor"):
-                _require_buildable(ev_msg)
-            elif ev_dir in ("recv", "load"):
-                _process_recv_term(ev_msg)
+            _add_declared_input(normalized_input)
 
         if valid_inputs:
             role_form.append(["inputs"] + valid_inputs)

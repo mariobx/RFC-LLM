@@ -68,11 +68,13 @@ Every extracted construct must strictly obey the MITRE CPSA formal syntax:
      * direction: "send" or "recv" (or "load"/"stor" for stateful memory locations)
      * channel: e.g. "handshake_channel"
      * message_term: prefix term tree using valid operators or plain identifier atoms.
-   - ROLETRAN EXECUTABILITY RULES:
+   - ROLETRAN EXECUTABILITY & HONEST OWNERSHIP RULES (STRICT):
      * Every variable in "inputs", "outputs", and "unique_originating" MUST appear in that role's trace events.
-     * "inputs": Basic values and channels known prior to execution (e.g. "handshake_channel", pre-shared keys). Must include all channel variables used in the trace. Must NEVER contain any "unique_originating" value.
+     * "inputs": Explicitly declare EVERY basic value, principal identity (`name`), channel (`chan`), and cryptographic key (`["ltk", ...]`, `["pubk", ...]`, `["privk", ...]`, `["invk", ...]`, `skey`) that THIS principal legitimately knows prior to execution. The compiler will NOT silently auto-inject missing keys or variables into `inputs`!
+     * CROSS-ROLE SECRET ISOLATION (HARD SCHEMA GATE): Two distinct roles MUST NEVER share the same asymmetric private key (`["privk", X]` or `["invk", K]`) in `inputs`, and Role B MUST NEVER list Role A's fresh `unique_originating`/`unique_generated` term in `inputs` (Role B must obtain it via `recv`).
+     * OPAQUE FORWARDED TOKENS & HASHES: If Role A receives a signed or encrypted token from Role B (e.g. an Authorization Server JWT `["enc", claims, ["privk", "as_id"]]`) and forwards it or hashes it (e.g. DPoP `ath = hash(access_token)`) without owning `["privk", "as_id"]`, Role A MUST model that token as an opaque `mesg` variable (`access_token: mesg`) and compute `["hash", "access_token"]`, NEVER take `["privk", "as_id"]` as an input and NEVER downgrade `hash(token)` to `hash(inner_atom)`!
      * "outputs": Established return terms (e.g. negotiated session tokens). Must NEVER repeat an "inputs" variable.
-     * "unique_originating": Fresh nonces or secrets (sort "text", "data", "skey", "akey") generated and first sent by this role.
+     * "unique_originating": Fresh nonces or secrets (sort "text", "data", "skey", "akey") generated and first sent by this role. Must NEVER appear in "inputs".
 
 4. Primary Secrecy & Confidentiality Goals (1-to-1 with RFC — Mandatory Coverage):
    - Whenever the RFC transmits, derives, or establishes a session key (`skey`), derived key (`["hash", ...]`), Diffie-Hellman shared secret (`["exp", ...]`), premaster secret, or confidential payload, you MUST list that target term in `primary_secrecy_goals` and include Secrecy Skeleton 3 with `listeners`.
