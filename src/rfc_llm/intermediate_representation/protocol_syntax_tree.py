@@ -242,6 +242,13 @@ class CPSAProtocolSpecification(BaseModel):
                         algebra="basic",
                         path=f"role[{role.role_name}].declarations",
                     )
+                if role.unique_generated:
+                    raise ValueError(
+                        f"Role '{role.role_name}' declared `unique_generated` ({role.unique_generated}) under 'basic' algebra. "
+                        "`uniq-gen` is strictly for Diffie-Hellman exponents (`rndx`/`expt`) under 'diffie-hellman' algebra; "
+                        "under 'basic' algebra move fresh terms to `unique_originating` (or for commit-then-reveal `hash(v)` "
+                        "before revealing `v`, place `v` in the originating role's `inputs` and declare `v` in skeleton `unique_originating`)."
+                    )
             for skel in self.skeletons:
                 for var_decl in skel.variables:
                     if var_decl.sort.value in CPSA_DH_ONLY_VARIABLE_SORTS:

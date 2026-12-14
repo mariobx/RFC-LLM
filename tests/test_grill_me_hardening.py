@@ -650,3 +650,89 @@ def test_mutant_dpo_generator_and_anti_cheating_audit_scm_and_json(tmp_path: Pat
         dpo_include_think=True,
     )
     assert gated_pairs == []
+
+
+# ---------------------------------------------------------------------------
+# Iteration 2 Regression Tests (8 Real-World Bugs Caught by Live Haiku 5.5 Gauntlet)
+# ---------------------------------------------------------------------------
+
+
+def test_iter2_live_caught_fixes_json_parser_base_sort_mesg_input_and_commit_reveal(tmp_path: Path):
+    from rfc_llm.prompt_loader import parse_llm_json
+
+    # 1. Trailing prose + brackets after a valid JSON object must NOT collapse into a list!
+    raw_trailing = '{"protocol_name": "EDHOC", "roles": []}\nNote: used ["exp", ["gen"], "x"] for DH.'
+    parsed = parse_llm_json(raw_trailing)
+    assert isinstance(parsed, dict)
+    assert parsed["protocol_name"] == "EDHOC"
+
+    # 2. Deprecated CPSA 4.4.9 sort `base` MUST be rejected at Pydantic validation time
+    with pytest.raises(ValidationError, match="deprecated"):
+        CPSAVariableDeclaration(name="peer_pub", sort=CPSASortEnum.BASE)
+
+    # 3. `mesg`-sorted variable inside `role.inputs` MUST be rejected at Pydantic validation time
+    with pytest.raises(ValidationError, match="sort 'mesg'"):
+        CPSAProtocolRole(
+            role_name="signer",
+            variables=[
+                CPSAVariableDeclaration(name="ch", sort=CPSASortEnum.CHAN),
+                CPSAVariableDeclaration(name="blob", sort=CPSASortEnum.MESG),
+            ],
+            trace=[CPSATraceEvent(direction="send", channel="ch", message_term="blob")],
+            inputs=["ch", "blob"],
+        )
+
+    # 4. `unique_generated` under `basic` algebra MUST be rejected at Pydantic validation time
+    with pytest.raises(ValidationError, match="unique_generated"):
+        CPSAProtocolSpecification(
+            protocol_name="bad_basic_ugen",
+            message_algebra="basic",
+            roles=[
+                CPSAProtocolRole(
+                    role_name="signer",
+                    variables=[
+                        CPSAVariableDeclaration(name="ch", sort=CPSASortEnum.CHAN),
+                        CPSAVariableDeclaration(name="claim", sort=CPSASortEnum.DATA),
+                    ],
+                    trace=[CPSATraceEvent(direction="send", channel="ch", message_term="claim")],
+                    inputs=["ch"],
+                    unique_generated=["claim"],
+                )
+            ],
+        )
+
+    # 5. Commit-then-reveal move (`defrole.uniq-orig` -> `defrole.inputs` + `defskeleton.uniq-orig`)
+    #    MUST PASS `audit_repair_crypto_regression`, while dropping all `recv` verification MUST FAIL!
+    base = _make_clean_symmetric_auth_spec()
+    commit_reveal_cand = copy.deepcopy(base)
+    commit_reveal_cand.roles[0].unique_originating = []
+    commit_reveal_cand.roles[0].inputs.append("nonce_c")
+    commit_reveal_cand.skeletons[0].unique_originating = ["nonce_c"]
+    assert audit_repair_crypto_regression(base, commit_reveal_cand).passed is True
+
+    unchecked_recv_cand = copy.deepcopy(base)
+    unchecked_recv_cand.roles[0].variables.append(CPSAVariableDeclaration(name="blob_r", sort=CPSASortEnum.MESG))
+    unchecked_recv_cand.roles[0].trace[1].message_term = "blob_r"
+    unchecked_recv_cand.roles[1].variables.append(CPSAVariableDeclaration(name="blob_s", sort=CPSASortEnum.MESG))
+    unchecked_recv_cand.roles[1].trace[0].message_term = "blob_s"
+    reg_recv = audit_repair_crypto_regression(base, unchecked_recv_cand)
+    assert reg_recv.passed is False
+    assert any("receiver-side" in v.lower() for v in reg_recv.violations)
+
+    # 6. MITRE defgoal verifier catches root-is-shape `(satisfies (no ...))` AND works with relative paths!
+    unauth_scm = tmp_path / "unauth.scm"
+    unauth_scm.write_text(
+        '(herald "Unauth Stub")\n'
+        "(defprotocol unauth basic\n"
+        "  (defrole a (vars (ch chan) (x data) (y mesg)) (trace (send ch x) (recv ch y)) (inputs ch x))\n"
+        "  (defrole b (vars (ch chan) (x mesg) (y data)) (trace (recv ch x) (send ch y)) (inputs ch y)))\n"
+        "(defskeleton unauth (vars (ch chan) (x data) (y mesg)) (defstrand a 2 (ch ch) (x x) (y y)))\n",
+        encoding="utf-8",
+    )
+    rep = execute_mitre_goal_verification(unauth_scm, output_dir=tmp_path / "out_unauth")
+    assert rep.executed is True
+    assert rep.goals_count == 1
+    assert rep.goals[0].satisfied is False
+    assert rep.goals[0].verdict == "COUNTEREXAMPLE_FOUND"
+    assert rep.goals[0].counterexample_labels == [0]
+

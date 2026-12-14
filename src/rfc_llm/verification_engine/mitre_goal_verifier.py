@@ -660,6 +660,49 @@ def _run_subprocess_with_hard_timeout(
         raise TimeoutError(f"Command {' '.join(cmd)} timed out after {timeout_seconds:.0f}s") from exc
 
 
+def _parse_goals_txt_counterexamples(goals_txt: str) -> List[Tuple[int, List[int]]]:
+    """Parses `<stem>_goals.txt` directly to capture EVERY counterexample shape label per root
+    — INCLUDING when a root skeleton itself is a realized `(shape)` annotated with `(satisfies (no ...))`,
+    which MITRE `cpsa4goalsat` prints as `(root)` identically to a satisfied root!
+    """
+    blocks = _split_top_level_sexprs(goals_txt or "")
+    roots_order: List[int] = []
+    root_ce_map: Dict[int, List[int]] = {}
+    label_to_root: Dict[int, int] = {}
+
+    for blk in blocks:
+        if not blk.startswith("(defskeleton"):
+            continue
+        lbl_m = re.search(r"\(\s*label\s+(\d+)\s*\)", blk)
+        if not lbl_m:
+            continue
+        lbl = int(lbl_m.group(1))
+        par_m = re.search(r"\(\s*parent\s+(\d+)\s*\)", blk)
+        if par_m is None:
+            root_lbl = lbl
+            label_to_root[lbl] = root_lbl
+            if root_lbl not in root_ce_map:
+                roots_order.append(root_lbl)
+                root_ce_map[root_lbl] = []
+        else:
+            parent_lbl = int(par_m.group(1))
+            root_lbl = label_to_root.get(parent_lbl, parent_lbl)
+            label_to_root[lbl] = root_lbl
+            if root_lbl not in root_ce_map:
+                roots_order.append(root_lbl)
+                root_ce_map[root_lbl] = []
+
+        # Inspect `(satisfies ...)` clause on any realized shape (root OR descendant!)
+        sat_m = re.search(r"\(\s*satisfies\b", blk)
+        if sat_m:
+            sub_blocks = _split_top_level_sexprs(blk[sat_m.start() :])
+            if sub_blocks and re.search(r"\(\s*no\b", sub_blocks[0]):
+                if lbl not in root_ce_map[root_lbl]:
+                    root_ce_map[root_lbl].append(lbl)
+
+    return [(r, root_ce_map[r]) for r in roots_order]
+
+
 def execute_mitre_goal_verification(
     scm_path: Path,
     output_dir: Optional[Path] = None,
@@ -669,7 +712,8 @@ def execute_mitre_goal_verification(
     """Generates `<stem>_goals.scm` and verifies every synthesized `defgoal` using MITRE's
     `cpsa4` and `cpsa4goalsat` binaries with strict non-vacuity enforcement on secrecy goals.
     """
-    target_dir = output_dir or scm_path.parent
+    scm_path = Path(scm_path).resolve()
+    target_dir = (Path(output_dir) if output_dir is not None else scm_path.parent).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     stem = scm_path.stem
 
@@ -691,9 +735,9 @@ def execute_mitre_goal_verification(
             error_message="MITRE cpsa4 or cpsa4goalsat binary not found.",
         )
 
-    goals_scm_path = target_dir / f"{stem}_goals.scm"
-    goals_txt_path = target_dir / f"{stem}_goals.txt"
-    goalsat_txt_path = target_dir / f"{stem}_goalsat.txt"
+    goals_scm_path = (target_dir / f"{stem}_goals.scm").resolve()
+    goals_txt_path = (target_dir / f"{stem}_goals.txt").resolve()
+    goalsat_txt_path = (target_dir / f"{stem}_goalsat.txt").resolve()
     goals_scm_path.write_text(goals_scm_text, encoding="utf-8")
 
     env = os.environ.copy()
@@ -749,6 +793,7 @@ def execute_mitre_goal_verification(
         )
 
     parsed_goalsat = parse_goalsat_output(out_gs)
+    parsed_txt_ce = dict(_parse_goals_txt_counterexamples(out_cpsa))
 
     # Determine realized base participant POV roles for strict non-vacuity enforcement on secrecy goals
     realized_roles: Set[str] = set()
@@ -766,7 +811,14 @@ def execute_mitre_goal_verification(
         ce_labels: List[int] = []
         raw_sat = False
         if idx < len(parsed_goalsat):
-            root_lbl, ce_labels = parsed_goalsat[idx]
+            root_lbl, gs_ce = parsed_goalsat[idx]
+            txt_ce = parsed_txt_ce.get(root_lbl, [])
+            # Merge descendant counterexamples from cpsa4goalsat AND root/descendant `(satisfies (no ...))` from goals.txt
+            merged_ce = list(gs_ce)
+            for lbl in txt_ce:
+                if lbl not in merged_ce:
+                    merged_ce.append(lbl)
+            ce_labels = merged_ce
             raw_sat = len(ce_labels) == 0
 
         kind = gspec["goal_kind"]

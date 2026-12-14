@@ -1064,6 +1064,32 @@ def compute_quality_assessment(
     if _spec_uses_long_term_keys(final_spec) and not _spec_has_any_security_assumptions(final_spec):
         modeling_defects.append("MISSING_NON_ORIG_ASSUMPTIONS")
 
+    # Flag degenerate send-only-crypto stubs where NO role verifies any `enc` or `hash` in any `recv` event
+    if final_spec is not None and len(final_spec.roles) >= 2:
+        def _has_verify_op(node: Any) -> bool:
+            if isinstance(node, list) and node:
+                if node[0] in ("enc", "hash"):
+                    return True
+                return any(_has_verify_op(sub) for sub in node[1:])
+            return False
+
+        any_send_crypto = any(
+            ev.direction == "send" and _has_verify_op(ev.message_term)
+            for r in final_spec.roles
+            for ev in r.trace
+        )
+        any_recv_crypto = any(
+            ev.direction == "recv" and _has_verify_op(ev.message_term)
+            for r in final_spec.roles
+            for ev in r.trace
+        )
+        any_secure_chan = any(
+            bool(r.confidential_channels or r.authenticated_channels)
+            for r in final_spec.roles
+        )
+        if any_send_crypto and not any_recv_crypto and not any_secure_chan:
+            modeling_defects.append("UNVERIFIED_OPAQUE_RECV_STUB")
+
     # Only LOW_CONFIDENCE_MODEL_OMISSION listener leaks (missing non-orig/conf or 1-strand stub) are modeling defects.
     # Genuine HIGH_CONFIDENCE_FLAW secrecy leaks are protocol findings and NEVER penalize quality_tier!
     has_low_conf_listener_omission = any(

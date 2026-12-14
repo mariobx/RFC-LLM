@@ -121,11 +121,22 @@ def _extract_spec_security_metrics(spec: CPSAProtocolSpecification) -> Dict[str,
     pov_skels = sum(1 for s in spec.skeletons if not s.listeners)
 
     op_totals: Dict[str, int] = {op: 0 for op in _CORE_CRYPTO_OPS}
+    recv_verify_ops = 0
     for role in spec.roles:
         for ev in role.trace:
             c = _count_crypto_ops_in_term(ev.message_term)
             for k, v in c.items():
                 op_totals[k] += v
+            if ev.direction == "recv":
+                recv_verify_ops += c["enc"] + c["hash"]
+
+    unique_fresh_names: Set[str] = set()
+    for r in spec.roles:
+        for t in r.unique_originating + r.unique_generated:
+            unique_fresh_names.add(sanitize_cpsa_symbol(t) if isinstance(t, str) else str(t))
+    for s in spec.skeletons:
+        for t in s.unique_originating + s.unique_generated:
+            unique_fresh_names.add(sanitize_cpsa_symbol(t) if isinstance(t, str) else str(t))
 
     return {
         "roles": len(spec.roles),
@@ -134,12 +145,14 @@ def _extract_spec_security_metrics(spec: CPSAProtocolSpecification) -> Dict[str,
         "role_fresh_terms": role_uniq,
         "skeleton_fresh_terms": skel_uniq,
         "total_fresh_terms": role_uniq + skel_uniq,
+        "unique_fresh_vars": len(unique_fresh_names),
         "role_non_orig": role_non,
         "skeleton_non_orig": skel_non,
         "total_non_orig": role_non + skel_non,
         "enc_ops": op_totals["enc"],
         "hash_ops": op_totals["hash"],
         "exp_ops": op_totals["exp"],
+        "recv_verify_ops": recv_verify_ops,
         "total_crypto_ops": sum(op_totals.values()),
         "hash_of_enc": _count_hash_of_enc_in_spec(spec),
         "hash_of_opaque_mesg": _count_hash_of_opaque_mesg_in_spec(spec),
@@ -202,19 +215,23 @@ def audit_repair_crypto_regression(
             f"`non-orig`/`pen-non-orig` entries, repaired candidate has only {cand_m['total_non_orig']}."
         )
 
-    # 4. uniq-orig + uniq-gen freshness assumptions must not be stripped from roles
-    # (Reclassifying rndx/expt from uniq-orig -> uniq-gen keeps role_fresh_terms invariant and is allowed.
-    # Removing duplicate skeleton-level uniq-orig when the defrole already declares it is also allowed.)
+    # 4. uniq-orig + uniq-gen freshness assumptions must not be stripped
+    # Allowed legitimate MITRE CPSA transformations that preserve full freshness:
+    # (a) Reclassifying rndx/expt from uniq-orig -> uniq-gen (keeps role_fresh_terms invariant).
+    # (b) Moving a commit-then-reveal term (e.g. PKCE code_verifier sent inside hash(v) before v)
+    #     from defrole.uniq-orig -> defrole.inputs + defskeleton.uniq-orig (keeps unique_fresh_vars invariant!).
     diag_permits_single_uniq_prune = any(
-        tok in diag_lower for tok in ("does not originate", "originates at a reception")
+        tok in diag_lower for tok in ("does not originate", "doesn't originate", "originates at a reception")
     )
     if cand_m["role_fresh_terms"] < base_m["role_fresh_terms"]:
-        # Even if the compiler says one bogus term does not originate, never allow wiping ALL role freshness to 0.
-        if not (diag_permits_single_uniq_prune and cand_m["role_fresh_terms"] >= 1):
+        preserved_via_skeleton = cand_m["unique_fresh_vars"] >= base_m["unique_fresh_vars"] and cand_m["skeleton_fresh_terms"] > base_m["skeleton_fresh_terms"]
+        if not preserved_via_skeleton and not (diag_permits_single_uniq_prune and cand_m["role_fresh_terms"] >= 1):
             violations.append(
                 f"Stripped role freshness assumption(s) (`uniq-orig`/`uniq-gen`): baseline roles declared "
-                f"{base_m['role_fresh_terms']} fresh terms, repaired roles declare only {cand_m['role_fresh_terms']}. "
-                "Do NOT remove a nonce/verifier from `uniq-orig` to satisfy `cpsa4roletran`."
+                f"{base_m['role_fresh_terms']} fresh terms ({base_m['unique_fresh_vars']} unique), repaired roles declare only "
+                f"{cand_m['role_fresh_terms']} ({cand_m['unique_fresh_vars']} unique across roles+skeletons). "
+                "Do NOT remove a nonce/verifier from `uniq-orig` to satisfy `cpsa4roletran` (for commit-then-reveal `hash(v)` "
+                "before `v`, put `v` in the originating role's `inputs` AND declare `v` in `defskeleton` `unique_originating`)."
             )
 
     # If baseline had fresh terms ONLY on skeletons (not on any role), ensure they were not wiped out entirely
@@ -226,10 +243,16 @@ def audit_repair_crypto_regression(
                 f"{cand_m['total_fresh_terms']} total fresh terms."
             )
 
-    # 5. Core cryptographic primitives must not be stripped out
+    # 5. Core cryptographic primitives and receiver-side verification must not be stripped out
     if base_m["enc_ops"] > 0 and cand_m["enc_ops"] == 0:
         violations.append(
             f"Eliminated ALL encryption/signature (`enc`) operations (baseline had {base_m['enc_ops']}, candidate has 0)."
+        )
+    if base_m["recv_verify_ops"] > 0 and cand_m["recv_verify_ops"] == 0:
+        violations.append(
+            f"Eliminated ALL receiver-side cryptographic verification (`enc`/`hash` inside `recv` events: "
+            f"baseline had {base_m['recv_verify_ops']}, candidate has 0). Do NOT replace the intended verifier's "
+            "received ciphertext/signature/MAC with an unchecked bare `mesg` variable."
         )
     if base_m["hash_ops"] > 0 and cand_m["hash_ops"] < base_m["hash_ops"]:
         violations.append(

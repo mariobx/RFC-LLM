@@ -56,12 +56,18 @@ class CPSAVariableDeclaration(BaseModel):
     @field_validator("sort")
     @classmethod
     def validate_variable_sort_scope(cls, sort_val: CPSASortEnum) -> CPSASortEnum:
-        """Forbids first-order logic sorts (strd, indx, fact) in role/skeleton (vars ...) declarations."""
+        """Forbids first-order logic sorts (strd, indx, fact) and deprecated DH sort `base` in role/skeleton `(vars ...)`."""
         if sort_val.value in CPSA_LOGIC_ONLY_SORTS:
             raise ValueError(
                 f"Sort '{sort_val.value}' is a first-order logic sort (Table 7.1) restricted to defrule/defgoal "
                 f"quantifiers and is forbidden in role or skeleton (vars ...) declarations (Tables 10.2 & 10.4). "
-                f"Valid variable sorts: {sorted(list(CPSA_ALL_VARIABLE_SORTS))}"
+                f"Valid variable sorts: {sorted(list(CPSA_ALL_VARIABLE_SORTS - {'base'}))}"
+            )
+        if sort_val == CPSASortEnum.BASE:
+            raise ValueError(
+                "Sort 'base' is deprecated and rejected by MITRE CPSA 4.4.9 (`mkVar: Variables of sort base are now deprecated`). "
+                "Model a peer's Diffie-Hellman public key by declaring an exponent variable of sort 'expt' (or 'rndx' if fresh) "
+                "and writing ['exp', ['gen'], '<expt_var>'] in the trace instead."
             )
         return sort_val
 
@@ -185,6 +191,14 @@ class CPSAProtocolRole(BaseModel):
                     mesg_vars,
                     f"role[{self.role_name}].trace[{idx}]",
                 )
+            mesg_sanitized = mesg_vars | {sanitize_cpsa_symbol(v) for v in mesg_vars}
+            for raw_in in self.inputs:
+                if isinstance(raw_in, str) and (raw_in in mesg_sanitized or sanitize_cpsa_symbol(raw_in) in mesg_sanitized):
+                    raise ValueError(
+                        f"Variable '{raw_in}' in role '{self.role_name}'.inputs has sort 'mesg', which is forbidden "
+                        "by MITRE `cpsa4roletran` (`Input is not a basic value or a channel`). Declare initial input "
+                        "parameters with sort 'data' or 'text', or bind opaque forwarded 'mesg' terms via a trace `recv` event."
+                    )
         return self
 
     def get_sanitized_var_sorts(self) -> Dict[str, str]:

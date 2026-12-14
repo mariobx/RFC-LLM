@@ -72,10 +72,13 @@ def _append_security_considerations_sections(
     selected_ids: List[str],
     toc_entries: List[TOCSectionEntry],
 ) -> List[str]:
-    """Ensures top-level Security Considerations sections are automatically included
+    """Ensures relevant Security Considerations sections are automatically included
     unless already selected or covered by a selected parent section.
+    Prefers top-level Security Considerations sections (and subsections of already-selected
+    chapters) so giant multi-chapter specs do not pull in unrelated leaf subsections.
     """
     result = list(selected_ids)
+    sec_candidates: List[TOCSectionEntry] = []
     for entry in toc_entries:
         title_lower = entry.title.lower().strip()
         is_sec_cons = (
@@ -84,9 +87,18 @@ def _append_security_considerations_sections(
             or title_lower.startswith("security considerations:")
             or (entry.section_id.count(".") == 0 and "security considerations" in title_lower)
         )
-        if not is_sec_cons:
-            continue
-        # Skip if exact ID or any ancestor prefix is already included
+        if is_sec_cons:
+            sec_candidates.append(entry)
+
+    top_level_sec = [e for e in sec_candidates if e.section_id.count(".") == 0]
+    selected_top_chapters = {sid.split(".", 1)[0] for sid in result}
+    preferred = (
+        top_level_sec
+        if top_level_sec
+        else [e for e in sec_candidates if e.section_id.split(".", 1)[0] in selected_top_chapters] or sec_candidates[:2]
+    )
+
+    for entry in preferred:
         sec_id = entry.section_id
         already_covered = any(
             existing == sec_id or sec_id.startswith(f"{existing}.")

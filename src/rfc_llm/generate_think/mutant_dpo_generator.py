@@ -293,15 +293,30 @@ def _mutate_scm_candidates(chosen_scm: str, is_dh: bool) -> List[Tuple[str, str,
                 candidates.append(("skeleton_non_orig_listener_conflict", "stage6_cpsa4", "skeleton_wellformed", mut))
                 break
 
-    # 7. missing_non_orig_security_defect: remove `(non-orig ...)` from skeletons (verified via MITRE `cpsa4goalsat` regression!)
-    all_non_spans = []
-    for ss, se in skel_spans:
-        sk_text = chosen_scm[ss:se]
-        for ns, ne in _find_sexpr_spans(sk_text, "non-orig", top_level_only=False):
-            all_non_spans.append((ss + ns, ss + ne))
+    # 7. missing_non_orig_security_defect: remove `(non-orig ...)` from BOTH skeletons and roles
+    #    (verified via MITRE `cpsa4goalsat` + `goals.txt` regression!)
+    all_non_spans = _find_sexpr_spans(chosen_scm, "non-orig", top_level_only=False)
     if all_non_spans:
         mut = _remove_sexpr_spans_cleanly(chosen_scm, all_non_spans)
         candidates.append(("missing_non_orig_security_defect", "stage6_cpsa4", "skeleton_wellformed", mut))
+
+    # 8. DH-specific surgical mutants:
+    #    (a) dh_rndx_in_uniq_orig: change `(uniq-gen <rndx_var>)` -> `(uniq-orig <rndx_var>)`
+    #    (b) dh_deprecated_base_sort: mutate an `expt` declaration in `(vars ...)` to deprecated `base`
+    if is_dh:
+        ug_spans = _find_sexpr_spans(chosen_scm, "uniq-gen", top_level_only=False)
+        if ug_spans:
+            us, ue = ug_spans[0]
+            mut_ug = chosen_scm[:us] + chosen_scm[us:ue].replace("(uniq-gen", "(uniq-orig", 1) + chosen_scm[ue:]
+            candidates.append(("dh_rndx_in_uniq_orig", "stage5_roletran", "sort_algebra", mut_ug))
+        for vs, ve in vars_spans:
+            v_text = chosen_scm[vs:ve]
+            m = re.search(r"\(([^()]+?)\s+(expt)\)", v_text)
+            if m:
+                mut_vars = v_text[: m.start(2)] + "base" + v_text[m.end(2) :]
+                mut = chosen_scm[:vs] + mut_vars + chosen_scm[ve:]
+                candidates.append(("dh_deprecated_base_sort", "stage5_roletran", "sort_algebra", mut))
+                break
 
     return candidates
 
@@ -372,12 +387,27 @@ def _mutate_json_ast_candidates(chosen_ast_clean: Dict[str, Any]) -> List[Tuple[
             candidates.append(("skeleton_non_orig_listener_conflict", "stage6_cpsa4", "skeleton_wellformed", m_ast, None))
             break
 
-    # 6. missing_non_orig_security_defect: remove non_originating from skeletons (verified via MITRE goalsat regression!)
-    if any(sk.get("non_originating") for sk in skels):
+    # 6. missing_non_orig_security_defect: remove non_originating from BOTH skeletons and roles
+    if any(sk.get("non_originating") for sk in skels) or any(r.get("non_originating") for r in roles):
         m_ast = copy.deepcopy(chosen_ast_clean)
         for sk in m_ast.get("skeletons") or []:
             sk.pop("non_originating", None)
+        for r in m_ast.get("roles") or []:
+            r.pop("non_originating", None)
         candidates.append(("missing_non_orig_security_defect", "stage6_cpsa4", "skeleton_wellformed", m_ast, None))
+
+    # 7. DH-specific JSON-IR mutant: mutate an `expt` variable sort to deprecated `base`
+    if is_dh:
+        for r_idx, role in enumerate(roles):
+            for v_idx, var in enumerate(role.get("variables") or []):
+                if var.get("sort") == "expt":
+                    m_ast = copy.deepcopy(chosen_ast_clean)
+                    m_ast["roles"][r_idx]["variables"][v_idx]["sort"] = "base"
+                    candidates.append(("dh_deprecated_base_sort", "stage5_roletran", "sort_algebra", m_ast, None))
+                    break
+            else:
+                continue
+            break
 
     return candidates
 

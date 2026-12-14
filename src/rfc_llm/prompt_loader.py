@@ -169,9 +169,30 @@ _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 def _unwrap_schema_envelope(parsed: Any) -> Any:
-    """Unwraps 1-element list wrappers or JSON-Schema `'properties'` envelopes if an LLM echoes schema structure."""
-    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
-        parsed = parsed[0]
+    """Unwraps list wrappers (including multi-fragment `json_repair` lists where a valid JSON object
+    was followed by trailing prose/brackets) or JSON-Schema `'properties'` envelopes.
+    """
+    if isinstance(parsed, list) and parsed:
+        if len(parsed) == 1 and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        else:
+            dict_items = [item for item in parsed if isinstance(item, dict) and item]
+            if dict_items:
+                priority_keys = (
+                    "protocol_name",
+                    "roles",
+                    "is_cryptographic_protocol",
+                    "selected_section_ids",
+                    "full_thinking_monologue",
+                    "properties",
+                )
+                prioritized = [
+                    d for d in dict_items if any(k in d for k in priority_keys)
+                ]
+                if prioritized:
+                    parsed = max(prioritized, key=lambda d: len(json.dumps(d, default=str)))
+                elif len(dict_items) == 1:
+                    parsed = dict_items[0]
 
     if (
         isinstance(parsed, dict)
@@ -203,7 +224,9 @@ def _unwrap_schema_envelope(parsed: Any) -> Any:
 
 
 def parse_llm_json(raw_content: Optional[str]) -> Any:
-    """Strips `<think>...</think>` reasoning blocks and markdown fences, then parses or repairs JSON."""
+    """Strips `<think>...</think>` reasoning blocks and markdown fences, decodes the primary
+    balanced JSON object cleanly (ignoring trailing notes), and repairs malformed JSON if needed.
+    """
     import json_repair
 
     text = (raw_content or "").strip()
@@ -221,22 +244,33 @@ def parse_llm_json(raw_content: Optional[str]) -> Any:
         if brace_idx != -1:
             cleaned = cleaned[brace_idx:].strip()
 
-    # 2. Strip markdown ```json ... ``` fences if present
+    # 2. Extract fenced ```json ... ``` block if present (even if preceded/followed by commentary)
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    else:
+        fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+        if fence_match:
+            cleaned = fence_match.group(1).strip()
 
-    # 3. Direct JSON parse with json_repair fallback
+    # 3. Direct JSON parse -> balanced raw_decode (ignores trailing prose!) -> json_repair fallback
     try:
         parsed = json.loads(cleaned)
     except Exception:
-        try:
-            parsed = json_repair.loads(cleaned)
-        except Exception:
-            brace_idx = cleaned.find("{")
-            if brace_idx != -1:
-                parsed = json_repair.loads(cleaned[brace_idx:])
-            else:
-                return {}
+        parsed = None
+        brace_idx = cleaned.find("{")
+        if brace_idx != -1:
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(cleaned, brace_idx)
+            except Exception:
+                parsed = None
+        if parsed is None:
+            try:
+                parsed = json_repair.loads(cleaned)
+            except Exception:
+                if brace_idx != -1:
+                    parsed = json_repair.loads(cleaned[brace_idx:])
+                else:
+                    return {}
 
     return _unwrap_schema_envelope(parsed)
