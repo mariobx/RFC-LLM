@@ -580,6 +580,7 @@ def compute_security_findings(
     exploration_telemetry: Optional[Dict[str, Any]] = None,
     sas_formulas: Optional[List[str]] = None,
     auth_only_rationale: Optional[str] = None,
+    goal_verification: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Produces an exhaustive, CPSA-4.4.9-manual-grounded formal security verdict report
     orthogonal to `quality_tier` (which grades translation & compilation fidelity).
@@ -662,8 +663,14 @@ def compute_security_findings(
     any_same_role_refl = any(bool(o.get("has_same_role_reflection")) for o in participant_povs)
     reflection_status = "SAME_ROLE_REFLECTION_DETECTED" if any_same_role_refl else "NO_REFLECTION"
 
-    # 5. Secrecy Analysis & Trustworthiness Triage
+    # 5. Secrecy Analysis, Non-Vacuity Enforcement & Trustworthiness Triage
+    realized_pov_roles = {
+        str(o.get("pov_role"))
+        for o in realized_povs
+        if o.get("pov_role")
+    }
     protected_secrets: List[str] = []
+    vacuous_secrets: List[str] = []
     leaked_secrets: List[str] = []
     secrecy_proof_details: List[Dict[str, Any]] = []
     for l_pov in listener_povs:
@@ -681,12 +688,30 @@ def compute_security_findings(
         pov_role = l_pov.get("pov_role")
 
         if shapes_cnt == 0:
-            verdict = "PROVED"
-            confidence = "PROVED"
-            triage_reason = "0 adversary listener shapes realized under declared assumptions."
-            for term in terms:
-                if term not in protected_secrets:
-                    protected_secrets.append(term)
+            # Strict non-vacuity: a 0-shape listener proof is ONLY valid if its base participant POV
+            # realized at least 1 honest execution shape; otherwise the secrecy proof is vacuous!
+            base_pov_realized = (
+                (str(pov_role) in realized_pov_roles)
+                if (pov_role and realized_pov_roles)
+                else bool(realized_povs)
+            )
+            if not base_pov_realized:
+                verdict = "VACUOUS"
+                confidence = "VACUOUS_DEAD_POV"
+                triage_reason = (
+                    f"Listener returned 0 shapes vacuously because base participant POV "
+                    f"('{pov_role or 'unknown'}') realized 0 shapes (dead handshake)."
+                )
+                for term in terms:
+                    if term not in vacuous_secrets:
+                        vacuous_secrets.append(term)
+            else:
+                verdict = "PROVED"
+                confidence = "PROVED"
+                triage_reason = "0 adversary listener shapes realized under declared assumptions (non-vacuous: base POV realized >=1 shape)."
+                for term in terms:
+                    if term not in protected_secrets:
+                        protected_secrets.append(term)
         else:
             verdict = "LEAKED"
             if not non_orig_list and not conf_list:
@@ -719,7 +744,9 @@ def compute_security_findings(
     clean_auth_rationale = (auth_only_rationale or "").strip() or None
     if not listener_povs:
         secrecy_status = "AUTH_ONLY_NO_SECRET" if clean_auth_rationale else "NOT_APPLICABLE_NO_LISTENER"
-    elif protected_secrets and not leaked_secrets:
+    elif vacuous_secrets and not leaked_secrets and not protected_secrets:
+        secrecy_status = "SECRECY_VACUOUS"
+    elif protected_secrets and not leaked_secrets and not vacuous_secrets:
         secrecy_status = "SECRECY_PROVED"
     elif leaked_secrets and not protected_secrets:
         secrecy_status = "SECRECY_LEAK_DETECTED"
@@ -748,7 +775,11 @@ def compute_security_findings(
 
     if secrecy_status == "SECRECY_PROVED":
         plain_english_summary.append(
-            f"Secrecy: Proved (0 leak shapes) for {', '.join(protected_secrets)}."
+            f"Secrecy: Proved (0 leak shapes, non-vacuous) for {', '.join(protected_secrets)}."
+        )
+    elif secrecy_status == "SECRECY_VACUOUS":
+        plain_english_summary.append(
+            f"Secrecy: VACUOUS for {', '.join(vacuous_secrets)} — base participant POV realized 0 shapes (dead handshake)."
         )
     elif secrecy_proof_details and leaked_secrets:
         hi = [d for d in secrecy_proof_details if d["confidence"] == "HIGH_CONFIDENCE_FLAW"]
@@ -769,9 +800,20 @@ def compute_security_findings(
     else:
         plain_english_summary.append("Secrecy: No listener skeleton declared (confidentiality untested).")
 
-    # 6. Explicit `defgoal` Satisfaction
+    # 6. Authoritative MITRE `defgoal` + `cpsa4goalsat` Verification
     goal_verdicts = [o.get("goal_satisfied") for o in outcomes if o.get("goal_satisfied") is not None]
-    if not goal_verdicts:
+    if goal_verification and goal_verification.get("executed"):
+        defgoal_status = str(goal_verification.get("overall_status") or "NO_EXPLICIT_DEFGOALS")
+        mitre_goals = list(goal_verification.get("goals") or [])
+        sat_cnt = int(goal_verification.get("satisfied_count", 0))
+        tot_cnt = int(goal_verification.get("goals_count", len(mitre_goals)))
+        ce_cnt = int(goal_verification.get("counterexample_count", 0))
+        vac_cnt = int(goal_verification.get("vacuous_count", 0))
+        plain_english_summary.append(
+            f"MITRE defgoal/cpsa4goalsat: {sat_cnt}/{tot_cnt} goals satisfied "
+            f"({ce_cnt} counterexamples, {vac_cnt} vacuous)."
+        )
+    elif not goal_verdicts:
         defgoal_status = "NO_EXPLICIT_DEFGOALS"
     elif all(v == "yes" for v in goal_verdicts):
         defgoal_status = "ALL_SATISFIED"
@@ -780,6 +822,10 @@ def compute_security_findings(
 
     # 7. Vulnerabilities & Anomalies Summary
     anomalies: List[str] = []
+    if vacuous_secrets:
+        anomalies.append(
+            f"SECRECY_VACUOUS: Listener skeleton(s) for {vacuous_secrets} returned 0 shapes vacuously because base POV realized 0 shapes."
+        )
     if leaked_secrets:
         anomalies.append(
             f"SECRECY_LEAK: Listener skeleton(s) realized shape(s) exposing {leaked_secrets}."
@@ -806,6 +852,12 @@ def compute_security_findings(
         anomalies.append(
             "CONDITIONAL_BRANCHED_SHAPES: At least one POV admits both a 1-strand unauthenticated shape and a >=2-strand authenticated shape."
         )
+    if goal_verification and goal_verification.get("executed"):
+        for g in goal_verification.get("goals") or []:
+            if g.get("counterexample_labels"):
+                anomalies.append(
+                    f"MITRE_DEFGOAL_COUNTEREXAMPLE: {g.get('target_description')} failed at shape label(s) {g.get('counterexample_labels')}."
+                )
 
     auth_tests = (exploration_telemetry or {}).get("authentication_tests_summary") or {
         "encryption_tests": 0,
@@ -829,17 +881,60 @@ def compute_security_findings(
         "role_reflection_status": reflection_status,
         "secrecy_status": secrecy_status,
         "protected_secrets": protected_secrets,
+        "vacuous_secrets": vacuous_secrets,
         "leaked_secrets": leaked_secrets,
         "secrecy_proof_details": secrecy_proof_details,
         "auth_only_rationale": clean_auth_rationale,
         "plain_english_summary": plain_english_summary,
         "defgoal_satisfaction_status": defgoal_status,
+        "mitre_defgoal_verification": goal_verification,
         "authentication_tests_summary": auth_tests,
         "shape_analysis_sentences_count": len(sas_list),
         "shape_analysis_sentences": sas_list,
         "anomalies_count": len(anomalies),
         "vulnerabilities_and_anomalies": anomalies,
     }
+
+
+def _spec_uses_long_term_keys(spec: Optional[CPSAProtocolSpecification]) -> bool:
+    if spec is None:
+        return False
+    lt_ops = {"privk", "invk", "ltk", "bltk"}
+
+    def _walk(node: Any) -> bool:
+        if isinstance(node, list) and node:
+            if isinstance(node[0], str) and node[0] in lt_ops:
+                return True
+            return any(_walk(sub) for sub in node[1:])
+        return False
+
+    for role in spec.roles:
+        for ev in role.trace:
+            if _walk(ev.message_term):
+                return True
+    return False
+
+
+def _spec_has_any_security_assumptions(spec: Optional[CPSAProtocolSpecification]) -> bool:
+    if spec is None:
+        return True
+    for role in spec.roles:
+        if (
+            role.non_originating
+            or role.pen_non_originating
+            or role.confidential_channels
+            or role.authenticated_channels
+        ):
+            return True
+    for skel in spec.skeletons:
+        if (
+            skel.non_originating
+            or skel.pen_non_originating
+            or skel.confidential_channels
+            or skel.authenticated_channels
+        ):
+            return True
+    return False
 
 
 def compute_quality_assessment(
@@ -851,14 +946,14 @@ def compute_quality_assessment(
     has_cryptographic_primitives: bool = True,
     security_findings: Optional[Dict[str, Any]] = None,
     final_spec: Optional[CPSAProtocolSpecification] = None,
+    initial_ast: Optional[Dict[str, Any]] = None,
+    rfc_style_fidelity_passed: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Computes the deterministic 4-tier translation & modeling quality grade (`GOLD`, `SILVER`, `BRONZE`, `REJECTED`).
 
-    Crucially decoupled from protocol security properties: a faithful, executable CPSA specification
-    of an RFC protocol is NEVER penalized in `quality_tier` if the RFC protocol itself is unilateral,
-    authentication-only (no `deflistener`), or has a formal vulnerability (secrecy leak, reflection,
-    or parameter disagreement) discovered by CPSA. Formal security properties are reported in
-    `security_findings`.
+    Strictly separates `modeling_defects` (which block `GOLD` and SFT/DPO when severe) from
+    `protocol_findings` (genuine RFC security vulnerabilities verified by MITRE CPSA/defgoal,
+    which NEVER penalize `quality_tier`).
     """
     outcomes = shapes_analysis.get("per_preskeleton_outcomes", [])
     participant_povs = [o for o in outcomes if o.get("skeleton_type") == "participant_pov"]
@@ -871,6 +966,8 @@ def compute_quality_assessment(
             "all_participant_povs_realized": False,
             "all_participant_povs_multi_strand": False,
             "all_secrecy_listeners_unrealized": False,
+            "modeling_defects": ["SOLVER_FAILED_OR_NO_SKELETONS"],
+            "protocol_findings": list(sec_report.get("vulnerabilities_and_anomalies") or []),
             "security_findings": sec_report,
             "post_training_routing": {
                 "eligible_for_sft_positive": False,
@@ -905,7 +1002,10 @@ def compute_quality_assessment(
         )
         == len(participant_povs)
     )
-    all_listeners_unrealized = bool(listener_povs) and all(
+    has_vacuous_secrecy = bool(sec_report.get("vacuous_secrets")) or (
+        sec_report.get("secrecy_status") == "SECRECY_VACUOUS"
+    )
+    all_listeners_unrealized = bool(listener_povs) and (not has_vacuous_secrecy) and all(
         o.get("realized_shapes_count", 0) == 0 for o in listener_povs
     )
 
@@ -932,32 +1032,69 @@ def compute_quality_assessment(
                 sec_report.setdefault("vulnerabilities_and_anomalies", []).append(anomaly_msg)
                 sec_report["anomalies_count"] = len(sec_report["vulnerabilities_and_anomalies"])
 
-    any_listener_leaked = any(
-        o.get("realized_shapes_count", 0) > 0 for o in listener_povs
-    ) or bool((sec_report or {}).get("leaked_secrets"))
+    # Separate objective modeling defects from genuine RFC protocol vulnerabilities!
+    modeling_defects: List[str] = []
+    severe_modeling_defects: List[str] = []
 
-    if not all_povs_realized or not has_cryptographic_primitives or any_preseeded_no_progress:
+    if not all_povs_realized:
+        modeling_defects.append("DEAD_PARTICIPANT_POV")
+        severe_modeling_defects.append("DEAD_PARTICIPANT_POV")
+    if has_vacuous_secrecy:
+        modeling_defects.append("VACUOUS_SECRECY_PROOF")
+        severe_modeling_defects.append("VACUOUS_SECRECY_PROOF")
+    if not has_cryptographic_primitives:
+        modeling_defects.append("NO_CRYPTOGRAPHIC_PRIMITIVES")
+        severe_modeling_defects.append("NO_CRYPTOGRAPHIC_PRIMITIVES")
+    if any_preseeded_no_progress:
+        modeling_defects.append("PRESEEDED_MULTI_STRAND_NO_PROGRESS")
+        severe_modeling_defects.append("PRESEEDED_MULTI_STRAND_NO_PROGRESS")
+
+    # Check if final_spec regressed cryptographically compared to initial Stage 2 extraction
+    if initial_ast and final_spec is not None:
+        from rfc_llm.verification_engine.crypto_regression_guard import audit_ast_dict_crypto_regression
+        reg = audit_ast_dict_crypto_regression(initial_ast, final_spec.model_dump())
+        if not reg.passed:
+            modeling_defects.append("CRYPTO_REGRESSION_DETECTED")
+            severe_modeling_defects.append("CRYPTO_REGRESSION_DETECTED")
+
+    if not roletran_passed:
+        modeling_defects.append("ROLETRAN_UNEXECUTABLE")
+    if has_dangling_response_flight:
+        modeling_defects.append("DANGLING_RESPONSE_FLIGHT")
+    if _spec_uses_long_term_keys(final_spec) and not _spec_has_any_security_assumptions(final_spec):
+        modeling_defects.append("MISSING_NON_ORIG_ASSUMPTIONS")
+
+    # Only LOW_CONFIDENCE_MODEL_OMISSION listener leaks (missing non-orig/conf or 1-strand stub) are modeling defects.
+    # Genuine HIGH_CONFIDENCE_FLAW secrecy leaks are protocol findings and NEVER penalize quality_tier!
+    has_low_conf_listener_omission = any(
+        d.get("confidence") == "LOW_CONFIDENCE_MODEL_OMISSION"
+        for d in (sec_report.get("secrecy_proof_details") or [])
+    )
+    if has_low_conf_listener_omission:
+        modeling_defects.append("LOW_CONFIDENCE_LISTENER_OMISSION")
+    if rfc_style_fidelity_passed is False:
+        modeling_defects.append("RFC_STYLE_FIDELITY_FAILED")
+
+    if severe_modeling_defects:
         tier = "BRONZE"
-    elif (
-        roletran_passed
-        and causal_multi_pov_count >= 1
-        and not has_dangling_response_flight
-        and not any_listener_leaked
-    ):
+    elif not modeling_defects and causal_multi_pov_count >= 1:
         tier = "GOLD"
     else:
         tier = "SILVER"
 
     total_repairs = stage5_attempts_count + stage6_attempts_count
+    sft_eligible = (tier in ("GOLD", "SILVER")) and (len(severe_modeling_defects) == 0)
     return {
         "quality_tier": tier,
         "all_participant_povs_realized": all_povs_realized,
         "all_participant_povs_multi_strand": all_povs_multi_strand,
         "all_secrecy_listeners_unrealized": all_listeners_unrealized,
+        "modeling_defects": modeling_defects,
+        "protocol_findings": list(sec_report.get("vulnerabilities_and_anomalies") or []),
         "security_findings": sec_report,
         "post_training_routing": {
-            "eligible_for_sft_positive": tier in ("GOLD", "SILVER"),
-            "dpo_contrastive_pairs_available": total_repairs if tier in ("GOLD", "SILVER") else 0,
+            "eligible_for_sft_positive": sft_eligible,
+            "dpo_contrastive_pairs_available": total_repairs if sft_eligible else 0,
             "compiler_repair_trajectories_available": total_repairs,
         },
     }
@@ -1013,6 +1150,8 @@ def write_trajectory_metadata_bundle(
     debloated_slice: Optional[str] = None,
     rfc_style_slice: Optional[str] = None,
     paired_stem: Optional[str] = None,
+    goal_verification: Optional[Dict[str, Any]] = None,
+    rfc_style_fidelity_audit: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Computes programmatic CPSA verification metrics, prepends `.scm` metadata headers,
     and writes `<protocol_stem>_trajectory.json` into `output_dir`.
@@ -1031,17 +1170,35 @@ def write_trajectory_metadata_bundle(
     ]
     exploration_telemetry = analyze_exploration_txt(trace_txt_path, dead_root_labels=dead_root_labels)
     sas_formulas = extract_shape_analysis_sentences(trace_txt_path) if solver_passed else []
+    effective_goal_verification = goal_verification
+    if effective_goal_verification is None and solver_passed and final_scm_path and final_scm_path.exists():
+        try:
+            from rfc_llm.verification_engine.mitre_goal_verifier import execute_mitre_goal_verification
+            effective_goal_verification = execute_mitre_goal_verification(
+                scm_path=final_scm_path,
+                output_dir=output_dir,
+                shapes_analysis=shapes_analysis,
+            ).model_dump()
+        except Exception:
+            effective_goal_verification = None
+
     security_findings = compute_security_findings(
         shapes_analysis=shapes_analysis,
         exploration_telemetry=exploration_telemetry,
         sas_formulas=sas_formulas,
         auth_only_rationale=final_spec.auth_only_rationale if final_spec else None,
+        goal_verification=effective_goal_verification,
     )
 
     stage5_attempts = stage5_record.get("repair_attempts", [])
     stage6_attempts = stage6_record.get("repair_attempts", [])
     roletran_passed = bool(stage5_record.get("final_passed", True))
     has_crypto = final_spec.has_cryptographic_primitives() if final_spec else True
+    rfc_style_passed_flag = (
+        bool(rfc_style_fidelity_audit.get("passed"))
+        if isinstance(rfc_style_fidelity_audit, dict) and "passed" in rfc_style_fidelity_audit
+        else None
+    )
     quality_assessment = compute_quality_assessment(
         solver_passed=solver_passed,
         shapes_analysis=shapes_analysis,
@@ -1051,12 +1208,15 @@ def write_trajectory_metadata_bundle(
         has_cryptographic_primitives=has_crypto,
         security_findings=security_findings,
         final_spec=final_spec,
+        initial_ast=stage2_record.get("initial_ast"),
+        rfc_style_fidelity_passed=rfc_style_passed_flag,
     )
 
     stage6_full = {
         **stage6_record,
         "exploration_telemetry_from_txt": exploration_telemetry,
         "shapes_analysis_from_shapes_txt": shapes_analysis,
+        "mitre_defgoal_verification": effective_goal_verification,
     }
 
     final_scm_with_header = ""
@@ -1117,6 +1277,7 @@ def write_trajectory_metadata_bundle(
             "verbatim_rfc_slice": verbatim_slice,
             "debloated_rfc_slice": debloated_slice,
             "rfc_style_slice": rfc_style_slice,
+            "rfc_style_fidelity_audit": rfc_style_fidelity_audit,
             "paired_stem": paired_stem,
             "intake_rationale": intake_rationale,
         },

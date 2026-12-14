@@ -24,6 +24,13 @@ from rfc_llm.verification_engine.mitre_build_orchestrator import (
     CPSABuildError,
     execute_mitre_make_build,
 )
+from rfc_llm.verification_engine.mitre_goal_verifier import (
+    MITREGoalOutcome,
+    MITREGoalVerificationReport,
+    execute_mitre_goal_verification,
+    generate_mitre_goals_scm,
+    parse_goalsat_output,
+)
 from rfc_llm.verification_engine.roletran_executability_gate import (
     RoletranVerificationResult,
     _strip_scm_comments_and_strings,
@@ -58,6 +65,11 @@ __all__ = [
     "CPSABuildArtifacts",
     "CPSABuildError",
     "execute_mitre_make_build",
+    "MITREGoalOutcome",
+    "MITREGoalVerificationReport",
+    "generate_mitre_goals_scm",
+    "parse_goalsat_output",
+    "execute_mitre_goal_verification",
     "fallback_sanitize_diagnostic_query",
     "formulate_rag_diagnostic_query",
     "repair_protocol_specification",

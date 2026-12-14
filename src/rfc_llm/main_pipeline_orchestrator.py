@@ -1724,6 +1724,8 @@ def run_rfc_translation_pipeline(
         debloated_slice=debloated_slice,
         rfc_style_slice=rfc_style_slice,
         paired_stem=paired_stem,
+        goal_verification=artifacts.goal_verification if artifacts else None,
+        rfc_style_fidelity_audit=rfc_style_fidelity_audit,
     )
 
     quality_tier = "REJECTED"

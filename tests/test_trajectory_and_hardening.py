@@ -1091,7 +1091,8 @@ def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
         compute_security_findings,
     )
 
-    # Case 1: High-confidence flaw (non-orig declared + multi-strand leak) -> HIGH_CONFIDENCE_FLAW & capped SILVER
+    # Case 1: High-confidence flaw (non-orig declared + multi-strand leak) -> HIGH_CONFIDENCE_FLAW,
+    # genuine protocol vulnerability does NOT penalize modeling quality_tier (remains GOLD with 0 modeling_defects!)
     hi_txt = tmp_path / "hi_leak_shapes.txt"
     hi_txt.write_text(
         "(defskeleton proto (vars (a b name)) (defstrand init 2 (a a) (b b)) (label 0))\n"
@@ -1111,9 +1112,10 @@ def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
     assert d0["leak_shape_labels"] == [3]
     assert any("High Confidence" in s for s in hi_sec["plain_english_summary"])
     hi_qa = compute_quality_assessment(True, hi_sa, 0, 0, security_findings=hi_sec)
-    assert hi_qa["quality_tier"] == "SILVER"
+    assert hi_qa["quality_tier"] == "GOLD"
+    assert hi_qa["modeling_defects"] == []
 
-    # Case 2: Low-confidence leak (no non-orig / no conf declared) -> LOW_CONFIDENCE_MODEL_OMISSION
+    # Case 2: Low-confidence leak (no non-orig / no conf declared) -> LOW_CONFIDENCE_MODEL_OMISSION & blocks GOLD
     lo_txt = tmp_path / "lo_leak_shapes.txt"
     lo_txt.write_text(
         "(defskeleton proto (vars (a b name)) (defstrand init 1) (label 0))\n"
@@ -1125,6 +1127,9 @@ def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
     lo_sec = compute_security_findings(lo_sa)
     assert lo_sec["secrecy_proof_details"][0]["confidence"] == "LOW_CONFIDENCE_MODEL_OMISSION"
     assert any("Low Confidence" in s for s in lo_sec["plain_english_summary"])
+    lo_qa = compute_quality_assessment(True, lo_sa, 0, 0, security_findings=lo_sec)
+    assert lo_qa["quality_tier"] != "GOLD"
+    assert "LOW_CONFIDENCE_LISTENER_OMISSION" in lo_qa["modeling_defects"]
 
     # Case 3: Authentication-only rationale without listener -> AUTH_ONLY_NO_SECRET
     auth_txt = tmp_path / "auth_only_shapes.txt"
