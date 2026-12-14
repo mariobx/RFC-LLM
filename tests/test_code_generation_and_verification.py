@@ -15,7 +15,18 @@ from rfc_llm.intermediate_representation.protocol_syntax_tree import (
     CPSAProtocolSpecification,
 )
 from rfc_llm.code_generation.cpsa_scheme_emitter import emit_cpsa_scheme
+from rfc_llm.system_config import SYSTEM_CONFIG
 from rfc_llm.verification_engine.roletran_executability_gate import verify_role_executability
+
+_MITRE_BINARIES_AVAILABLE = all(
+    bin_path.exists()
+    for bin_path in (
+        SYSTEM_CONFIG.CPSA4_BIN,
+        SYSTEM_CONFIG.CPSA4ROLETRAN_BIN,
+        SYSTEM_CONFIG.CPSA4SHAPES_BIN,
+        SYSTEM_CONFIG.CPSA4INIT_BIN,
+    )
+)
 from rfc_llm.verification_engine.mitre_build_orchestrator import execute_mitre_make_build
 
 
@@ -111,6 +122,7 @@ def test_scheme_emitter_generates_valid_scm(tmp_path: Path, valid_unilateral_spe
     assert "(defskeleton unilateral_auth" in content
 
 
+@pytest.mark.skipif(not _MITRE_BINARIES_AVAILABLE, reason="MITRE CPSA 4.4.9 binaries not installed")
 def test_roletran_gate_accepts_valid_protocol(tmp_path: Path, valid_unilateral_spec: CPSAProtocolSpecification):
     scm_path = emit_cpsa_scheme(valid_unilateral_spec, tmp_path)
     result = verify_role_executability(scm_path)
@@ -121,6 +133,7 @@ def test_roletran_gate_accepts_valid_protocol(tmp_path: Path, valid_unilateral_s
     assert "(defproc init" in result.procedural_defproc_code
 
 
+@pytest.mark.skipif(not _MITRE_BINARIES_AVAILABLE, reason="MITRE CPSA 4.4.9 binaries not installed")
 def test_roletran_gate_rejects_unexecutable_protocol(tmp_path: Path, unexecutable_spec: CPSAProtocolSpecification):
     scm_path = emit_cpsa_scheme(unexecutable_spec, tmp_path)
     result = verify_role_executability(scm_path)
@@ -130,6 +143,7 @@ def test_roletran_gate_rejects_unexecutable_protocol(tmp_path: Path, unexecutabl
     assert "Received term cannot be fully destructured" in result.error_diagnostic
 
 
+@pytest.mark.skipif(not _MITRE_BINARIES_AVAILABLE, reason="MITRE CPSA 4.4.9 binaries not installed")
 def test_mitre_build_orchestrator_compiles_artifacts(tmp_path: Path, valid_unilateral_spec: CPSAProtocolSpecification):
     scm_path = emit_cpsa_scheme(valid_unilateral_spec, tmp_path)
     artifacts = execute_mitre_make_build(scm_path, tmp_path)
@@ -165,8 +179,9 @@ def test_compiler_diagnostic_repair_patches_spec(monkeypatch, tmp_path: Path, un
 
     assert ["invk", "k"] in repaired_spec.roles[0].inputs
     scm_path = emit_cpsa_scheme(repaired_spec, tmp_path)
-    res = verify_role_executability(scm_path)
-    assert res.is_executable is True
+    if _MITRE_BINARIES_AVAILABLE:
+        res = verify_role_executability(scm_path)
+        assert res.is_executable is True
 
 
 def test_cpsa_term_desugaring_and_validation():

@@ -287,8 +287,11 @@ def _mutate_scm_candidates(chosen_scm: str, is_dh: bool) -> List[Tuple[str, str,
             non_items = _split_sexpr_children(sk_text[non_spans[0][0] : non_spans[0][1]])
             if len(non_items) >= 2:
                 key_term = non_items[1]
-                # Insert `(deflistener <key_term>)` right before closing `)` of the skeleton
-                mut_skel = sk_text[:-1].rstrip() + f"\n  (deflistener {key_term}))"
+                # Insert `(deflistener <key_term>)` immediately BEFORE `(non-orig ...)` (after `defstrand*`)
+                # so MITRE `cpsa4` reports the semantic error `non-orig <key> carried` rather than a
+                # declaration-ordering syntax error (`deflistener declaration too late`).
+                non_start = non_spans[0][0]
+                mut_skel = sk_text[:non_start] + f"(deflistener {key_term})\n  " + sk_text[non_start:]
                 mut = chosen_scm[:ss] + mut_skel + chosen_scm[se:]
                 candidates.append(("skeleton_non_orig_listener_conflict", "stage6_cpsa4", "skeleton_wellformed", mut))
                 break
@@ -396,8 +399,18 @@ def _mutate_json_ast_candidates(chosen_ast_clean: Dict[str, Any]) -> List[Tuple[
             r.pop("non_originating", None)
         candidates.append(("missing_non_orig_security_defect", "stage6_cpsa4", "skeleton_wellformed", m_ast, None))
 
-    # 7. DH-specific JSON-IR mutant: mutate an `expt` variable sort to deprecated `base`
+    # 7. DH-specific JSON-IR mutants:
+    #    (a) dh_rndx_in_uniq_orig: move a `unique_generated` `rndx` exponent into `unique_originating`
+    #    (b) dh_deprecated_base_sort: mutate an `expt` variable sort to deprecated `base`
     if is_dh:
+        for r_idx, role in enumerate(roles):
+            ug = role.get("unique_generated") or []
+            if ug:
+                m_ast = copy.deepcopy(chosen_ast_clean)
+                moved = m_ast["roles"][r_idx]["unique_generated"].pop(0)
+                m_ast["roles"][r_idx].setdefault("unique_originating", []).append(moved)
+                candidates.append(("dh_rndx_in_uniq_orig", "stage5_roletran", "sort_algebra", m_ast, None))
+                break
         for r_idx, role in enumerate(roles):
             for v_idx, var in enumerate(role.get("variables") or []):
                 if var.get("sort") == "expt":

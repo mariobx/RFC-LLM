@@ -195,14 +195,48 @@ def extract_protocol_specification(
         )
 
         try:
-            correction_response = complete_llm_request(
-                corr_kwargs,
-                messages=[
+            finish_reason = (
+                getattr(response.choices[0], "finish_reason", None)
+                if getattr(response, "choices", None)
+                else None
+            )
+            oversized_or_truncated = (
+                finish_reason == "length"
+                or (not parsed_data and len(raw_content or "") > 20000)
+                or len(raw_content or "") > 45000
+            )
+            if oversized_or_truncated:
+                logger.warning(
+                    "Stage 2 previous response was oversized/truncated (len=%d, finish_reason=%s); "
+                    "running clean compact regeneration without echoing broken nested JSON.",
+                    len(raw_content or ""),
+                    finish_reason,
+                )
+                compact_recovery_prompt = (
+                    f"{correction_prompt}\n\n"
+                    "CRITICAL RECOVERY INSTRUCTION: Your previous JSON response exceeded safe length / "
+                    "corrupted deeply nested brackets (exponential KDF/transcript-hash re-inlining). "
+                    "Regenerate the ENTIRE CPSAProtocolSpecification JSON cleanly from scratch, keeping "
+                    "every `message_term` compact (maximum <= 4 nested `hash`/`enc` layers, without "
+                    "re-inlining previous ciphertexts inside later transcript hashes) while preserving "
+                    "100% of the RFC's cryptographic bindings, DH exponents, keys, and roles."
+                )
+                corr_messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "user", "content": compact_recovery_prompt},
+                ]
+            else:
+                corr_messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                     {"role": "assistant", "content": raw_content},
                     {"role": "user", "content": correction_prompt},
-                ],
+                ]
+
+            correction_response = complete_llm_request(
+                corr_kwargs,
+                messages=corr_messages,
                 timeout=corr_cfg.timeout,
                 num_retries=0,
                 completion_fn=litellm.completion,

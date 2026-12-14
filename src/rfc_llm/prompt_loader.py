@@ -269,7 +269,10 @@ def parse_llm_json(raw_content: Optional[str]) -> Any:
                 parsed = json_repair.loads(cleaned)
             except Exception:
                 if brace_idx != -1:
-                    parsed = json_repair.loads(cleaned[brace_idx:])
+                    try:
+                        parsed = json_repair.loads(cleaned[brace_idx:])
+                    except Exception:
+                        return {}
                 else:
                     return {}
 

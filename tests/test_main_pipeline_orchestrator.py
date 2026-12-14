@@ -76,6 +76,20 @@ def test_pipeline_rejects_ineligible_rfc(tmp_path: Path):
     """Pipeline immediately halts on administrative or MIB documents at Stage 1a without creating dead RFC folders."""
     import json
     mib_rfc_path = SYSTEM_CONFIG.RFCS_DIR / "rfc2358.txt"
+    if not mib_rfc_path.is_file():
+        mib_rfc_path = tmp_path / "rfc2358.txt"
+        mib_rfc_path.write_text(
+            "Network Working Group                                        J. Flick\n"
+            "Request for Comments: 2358                            Hewlett-Packard\n"
+            "Category: Standards Track                                   June 1998\n\n\n"
+            "          Definitions of Managed Objects for the Ethernet-like\n"
+            "                            Interface Types\n\n"
+            "Abstract\n\n"
+            "   This memo defines a portion of the Management Information Base (MIB)\n"
+            "   for use with network management protocols in the Internet community.\n\n"
+            + "   MIB managed objects definition body.\n" * 60,
+            encoding="utf-8",
+        )
     rfc_out = tmp_path / "rfc2358_out"
     summary = run_rfc_translation_pipeline(
         rfc_file_path=mib_rfc_path,
@@ -90,6 +104,18 @@ def test_pipeline_rejects_ineligible_rfc(tmp_path: Path):
     assert idx_data["rfc_directories"] == []
 
 
+_MITRE_BINARIES_AVAILABLE = all(
+    bin_path.exists()
+    for bin_path in (
+        SYSTEM_CONFIG.CPSA4_BIN,
+        SYSTEM_CONFIG.CPSA4ROLETRAN_BIN,
+        SYSTEM_CONFIG.CPSA4SHAPES_BIN,
+        SYSTEM_CONFIG.CPSA4INIT_BIN,
+    )
+)
+
+
+@pytest.mark.skipif(not _MITRE_BINARIES_AVAILABLE, reason="MITRE CPSA 4.4.9 binaries not installed")
 def test_pipeline_e2e_successful_synthesis_and_build(tmp_path: Path, mock_valid_spec: CPSAProtocolSpecification):
     """Pipeline successfully synthesizes and verifies all MITRE shapes when given an eligible RFC."""
     rfc_source = tmp_path / "rfc9999.txt"
@@ -156,6 +182,7 @@ def test_pipeline_e2e_successful_synthesis_and_build(tmp_path: Path, mock_valid_
         assert str((tmp_path / "rfc9999_out").resolve()) in idx_payload["rfc_directories"]
 
 
+@pytest.mark.skipif(not _MITRE_BINARIES_AVAILABLE, reason="MITRE CPSA 4.4.9 binaries not installed")
 def test_pipeline_resumes_from_mid_rfc_stage2_checkpoint(tmp_path: Path, mock_valid_spec: CPSAProtocolSpecification):
     """When resume_checkpoint=True and verbatim_slice.txt + initial_ast.json exist on disk,
     Stage 1 and Stage 2 LLM calls are skipped and synthesis resumes directly at Stage 3-6.

@@ -101,8 +101,9 @@ Every extracted construct must strictly obey the MITRE CPSA formal syntax:
      * non_originating: uncompromised long-term/private keys (must NEVER overlap with `listeners`)
      * unique_originating: [] (rely on the role's `unique_originating` declarations)
 
-6. State-Space Termination & Directional Separation (15s CPSA4 Limit):
+6. State-Space Termination, Bounded Term Depth & Directional Separation (15s CPSA4 Limit):
    - NEVER give a Request `(enc ...)` / `(hash ...)` and a Response `(enc ...)` / `(hash ...)` the exact same untagged tuple arity and key structure!
    - Include the actual RFC message type, header, or opcode field (or distinct RFC message header sort `data` vs `text`) inside each flight so CPSA4 cannot unify a Response with a Request in an infinite loop.
+   - BOUNDED SYMBOLIC TERM DEPTH FOR MULTI-STAGE KDF / TRANSCRIPT-HASH PROTOCOLS (e.g., EDHOC, TLS 1.3, Noise, IKEv2): CPSA S-expressions have no `let`-bindings, so recursively re-embedding an encrypted message/MAC inside a transcript hash `TH_k` that ALREADY embeds `TH_{k-1}` causes exponential `O(2^N)` tree blowup and JSON truncation. Keep every `message_term` compact (maximum `<= 4` nested `hash`/`enc` layers) by binding each KDF/transcript hash directly over its distinct domain tag, DH shared secrets, identities, suites, and connection IDs (e.g., `["hash", "\"PRK_3e2m\"", dh_xy, dh_rx, th_inputs...]`) without recursively re-inlining previous ciphertexts inside subsequent transcript hashes. Preserve every cryptographic binding—never drop DH terms, keys, or MACs.
 
 Return ONLY a valid JSON object matching the requested CPSAProtocolSpecification schema.
