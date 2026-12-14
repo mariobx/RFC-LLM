@@ -44,6 +44,170 @@ PAIRED_INDEX_HEADER = [
 
 _HEADER_DIVIDER = "=" * 72
 
+_FIDELITY_STOPWORDS = {
+    "THE", "AND", "FOR", "WITH", "FROM", "THAT", "THIS", "MUST", "SHALL", "SHOULD",
+    "MAY", "NOT", "REQUIRED", "OPTIONAL", "RECOMMENDED", "SECTION", "RFC", "TABLE",
+    "FIGURE", "PAGE", "NOTE", "HTTP", "HTTPS", "JSON", "URL", "URI", "UTF", "ASCII",
+    "HTML", "XML", "GET", "POST", "PUT", "DELETE", "HEAD", "STATUS", "CODE", "ERROR",
+    "CLIENT", "SERVER", "USER", "HOST", "DATA", "TEXT", "NAME", "TYPE", "VALUE",
+    "LIST", "TRUE", "FALSE", "NULL", "NONE", "WHEN", "WHERE", "THEN", "ELSE", "ONLY",
+    "BOTH", "EACH", "INTO", "OVER", "UPON", "USED", "USES", "USING", "BEEN", "HAVE",
+    "WILL", "SUCH", "ALSO", "MORE", "LESS", "THAN", "THEM", "THEY", "THEIR", "WHAT",
+    "WHICH", "WHILE", "AFTER", "BEFORE", "UNDER", "ABOVE", "BELOW", "BETWEEN",
+}
+
+_CRYPTO_PRIMITIVE_RE = re.compile(
+    r"\b(?:SHA-?(?:1|224|256|384|512)|HMAC(?:-[A-Z0-9]+)?|HKDF(?:-[A-Z0-9]+)?|"
+    r"AES(?:-\d+)?(?:-(?:GCM|CBC|CTR|CCM|KW))?|CHACHA20(?:-POLY1305)?|"
+    r"RSA(?:-[A-Z0-9]+)?|ECDSA|ED25519|ED448|X25519|X448|ECDH|ECDHE|DH|DHE|"
+    r"PKCE|DPOP|S256|JWT|JWS|JWE|JWK|OAUTH|OIDC|MTLS|TLS|DTLS|IKEV2|OSCORE|AEAD|"
+    r"PBKDF2|SCRYPT|ARGON2|MAC|KDF|PRF|PRK|OKM|NONCE|SALT|IV|AD|AAD)\b",
+    re.IGNORECASE,
+)
+
+_IDENTIFIER_TOKEN_RE = re.compile(
+    r"\b(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|"
+    r"[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[0-9]+[A-Z0-9]*)\b"
+)
+
+
+def _strip_provenance_header(rfc_style_text: str) -> str:
+    if _HEADER_DIVIDER in (rfc_style_text or ""):
+        return rfc_style_text.split(_HEADER_DIVIDER, 1)[1].strip()
+    return (rfc_style_text or "").strip()
+
+
+def _extract_salient_protocol_tokens(text: str) -> Dict[str, str]:
+    """Extracts high-signal cryptographic primitive names and protocol field identifiers.
+    Returns `{lowercase_key: canonical_source_spelling}` capped at the most salient tokens.
+    """
+    counts: Dict[str, int] = {}
+    spellings: Dict[str, str] = {}
+
+    for m in _CRYPTO_PRIMITIVE_RE.finditer(text or ""):
+        tok = m.group(0)
+        key = tok.lower()
+        if tok.upper() in _FIDELITY_STOPWORDS:
+            continue
+        counts[key] = counts.get(key, 0) + 3
+        spellings.setdefault(key, tok)
+
+    for m in _IDENTIFIER_TOKEN_RE.finditer(text or ""):
+        tok = m.group(0)
+        if len(tok) < 3 or tok.upper() in _FIDELITY_STOPWORDS:
+            continue
+        key = tok.lower()
+        counts[key] = counts.get(key, 0) + 1
+        spellings.setdefault(key, tok)
+
+    # Sort by frequency descending, then deterministic alphabetical order; keep top 30
+    ranked = sorted(counts.keys(), key=lambda k: (-counts[k], k))[:30]
+    return {k: spellings[k] for k in ranked}
+
+
+def audit_rfc_style_fidelity(
+    debloated_slice: str,
+    rfc_style_text: str,
+    *,
+    min_token_recall: float = 0.55,
+) -> Dict[str, object]:
+    """Deterministic fidelity audit verifying that `--rfc-style` distillation did not drop
+    core cryptographic/protocol identifiers or distort RFC 2119 `MUST`/`SHALL` vs `SHOULD`/`MAY` norms.
+    """
+    src = (debloated_slice or "").strip()
+    body = _strip_provenance_header(rfc_style_text)
+    violations: list[str] = []
+
+    if not body:
+        return {
+            "passed": False,
+            "crypto_token_recall": 0.0,
+            "preserved_tokens": [],
+            "missing_tokens": [],
+            "source_must_count": 0,
+            "distilled_must_count": 0,
+            "source_should_may_count": 0,
+            "distilled_should_may_count": 0,
+            "violations": ["Distilled --rfc-style body is empty."],
+        }
+
+    # 1. Non-triviality check
+    if len(src) >= 400 and len(body) < 100:
+        violations.append(
+            f"Distilled body is suspiciously short ({len(body)} chars vs {len(src)} source chars)."
+        )
+
+    # 2. Cryptographic & protocol identifier preservation recall
+    src_tokens = _extract_salient_protocol_tokens(src)
+    body_lower = body.lower()
+    preserved: list[str] = []
+    missing: list[str] = []
+    for key, canon in src_tokens.items():
+        if re.search(rf"(?<![a-z0-9_]){re.escape(key)}(?![a-z0-9_])", body_lower):
+            preserved.append(canon)
+        else:
+            missing.append(canon)
+
+    recall = (len(preserved) / len(src_tokens)) if src_tokens else 1.0
+    if len(src_tokens) >= 4 and recall < min_token_recall:
+        violations.append(
+            f"Low cryptographic/identifier fidelity: only {len(preserved)}/{len(src_tokens)} "
+            f"({recall:.0%}, threshold {min_token_recall:.0%}) key source tokens preserved "
+            f"(missing: {', '.join(missing[:8])})."
+        )
+
+    # 3. RFC 2119 normative modality fidelity (MUST/SHALL vs SHOULD/MAY/OPTIONAL)
+    src_must = len(re.findall(r"\b(?:MUST|SHALL|REQUIRED)\b", src))
+    dist_must = len(re.findall(r"\b(?:MUST|SHALL|REQUIRED)\b", body))
+    src_opt = len(re.findall(r"\b(?:SHOULD|MAY|OPTIONAL|RECOMMENDED)\b", src))
+    dist_opt = len(re.findall(r"\b(?:SHOULD|MAY|OPTIONAL|RECOMMENDED)\b", body))
+
+    if src_must == 0 and src_opt >= 2 and dist_must >= 3:
+        violations.append(
+            f"RFC 2119 modality inflation: source had 0 MUST/SHALL clauses (only {src_opt} SHOULD/MAY/OPTIONAL), "
+            f"but distilled --rfc-style invented {dist_must} MUST/SHALL clauses."
+        )
+    elif src_must >= 4 and dist_must == 0:
+        violations.append(
+            f"RFC 2119 normative erasure: source had {src_must} MUST/SHALL requirements, "
+            "but distilled --rfc-style preserved 0 MUST/SHALL clauses."
+        )
+
+    return {
+        "passed": len(violations) == 0,
+        "crypto_token_recall": round(recall, 4),
+        "preserved_tokens": preserved,
+        "missing_tokens": missing,
+        "source_must_count": src_must,
+        "distilled_must_count": dist_must,
+        "source_should_may_count": src_opt,
+        "distilled_should_may_count": dist_opt,
+        "violations": violations,
+    }
+
+
+def build_paired_modeling_context(
+    rfc_style_slice: Optional[str],
+    debloated_slice: str,
+    *,
+    max_verbatim_chars: int = 48000,
+) -> str:
+    """Combines a fidelity-verified `--rfc-style` projection with the authoritative debloated
+    verbatim specification slice so Stage 2 and Stage 5 never rely on a blind distillation alone.
+    """
+    clean_debloated = (debloated_slice or "").strip()
+    if not rfc_style_slice or not rfc_style_slice.strip():
+        return clean_debloated
+    verbatim_excerpt = clean_debloated[:max_verbatim_chars]
+    if len(clean_debloated) > max_verbatim_chars:
+        verbatim_excerpt += "\n... [Remaining verbatim excerpt truncated at 48,000-char limit] ..."
+    return (
+        "=== VERIFIED RFC-STYLE PROTOCOL SUMMARY (Structural & Flight Guide) ===\n"
+        f"{rfc_style_slice.strip()}\n\n"
+        "=== AUTHORITATIVE VERBATIM SPECIFICATION EXCERPT (Ground Truth — Overrides Summary on Any Conflict) ===\n"
+        f"{verbatim_excerpt}"
+    )
+
 
 def get_paired_slices_dir(paired_dir: Optional[Path] = None) -> Path:
     target = paired_dir or (SYSTEM_CONFIG.PROJECT_ROOT / "refrences" / "global_standards" / "paired_slices")
@@ -294,6 +458,15 @@ def synthesize_or_load_rfc_style_slice(
         run_rfc_style_path = run_slices_dir / f"{canon_stem}__rfc_style.txt"
         run_rfc_style_path.write_text(rfc_style_text, encoding="utf-8")
 
+    fidelity_audit = audit_rfc_style_fidelity(debloated_slice, rfc_style_text)
+    if not fidelity_audit["passed"]:
+        logger.warning(
+            "RFC-style fidelity audit FAILED for %s (%s): %s",
+            doc_id,
+            canon_stem,
+            "; ".join(fidelity_audit["violations"]),
+        )
+
     return rfc_style_text, {
         "stem": canon_stem,
         "cache_hit": cache_hit,
@@ -305,4 +478,6 @@ def synthesize_or_load_rfc_style_slice(
         "verbatim_chars": len(verbatim_slice),
         "debloated_chars": len(debloated_slice),
         "rfc_style_chars": len(rfc_style_text),
+        "fidelity_passed": bool(fidelity_audit["passed"]),
+        "fidelity_audit": fidelity_audit,
     }

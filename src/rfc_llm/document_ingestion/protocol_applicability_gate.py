@@ -16,7 +16,7 @@ from rfc_llm.prompt_loader import (
     build_schema_system_prompt,
     parse_llm_json,
 )
-from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG, complete_llm_request
 
 logger = get_pipeline_logger("applicability_gate")
 
@@ -84,13 +84,15 @@ def evaluate_protocol_applicability(
             max_tokens=cfg.max_tokens,
             json_mode=True,
         )
-        response = litellm.completion(
-            **llm_kwargs,
+        response = complete_llm_request(
+            llm_kwargs,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             timeout=cfg.timeout,
+            completion_fn=litellm.completion,
+            stage="router",
         )
         from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
         GLOBAL_COST_TRACKER.record_llm_call(response, role="router", model_name=model_name, stage=1)
@@ -126,6 +128,9 @@ def evaluate_protocol_applicability(
         return report
 
     except Exception as exc:
+        from rfc_llm.cost_tracker import CostBudgetExceededError
+        if isinstance(exc, CostBudgetExceededError):
+            raise
         logger.error("LLM gatekeeper evaluation failed: %s. Falling back to heuristic check.", str(exc))
         combined_text = f"{title} {abstract} {toc_summary}".lower()
         has_crypto = any(

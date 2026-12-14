@@ -226,10 +226,14 @@ def repair_protocol_specification(
             "principals instead of spawning unbounded `*-0, *-1` strands."
         )
 
-    # Truncate verbatim slice to concise context to preserve token quota across multiple repair passes
-    slice_snippet = verbatim_slice[:3000]
-    if len(verbatim_slice) > 3000:
-        slice_snippet += "\n... [Remaining RFC specification text truncated for compiler repair pass] ..."
+    # Preserve the full verbatim/paired protocol specification during repair (up to 48,000 chars)
+    # so late security sections, key derivations, and extensions are never truncated away.
+    repair_slice_max_chars = 48000
+    slice_snippet = verbatim_slice[:repair_slice_max_chars]
+    if len(verbatim_slice) > repair_slice_max_chars:
+        slice_snippet += (
+            f"\n... [Remaining RFC specification text truncated at {repair_slice_max_chars:,}-char repair cap] ..."
+        )
 
     prior_history_block = ""
     if prior_attempts:

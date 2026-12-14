@@ -24,7 +24,11 @@ from rfc_llm.document_ingestion.handshake_section_router import route_handshake_
 from rfc_llm.document_ingestion.programmatic_debloater import debloat_protocol_slice
 from rfc_llm.document_ingestion.protocol_applicability_gate import evaluate_protocol_applicability
 from rfc_llm.document_ingestion.rfc_header_filter import filter_rfc_header
-from rfc_llm.document_ingestion.rfc_style_distiller import sanitize_paired_stem, synthesize_or_load_rfc_style_slice
+from rfc_llm.document_ingestion.rfc_style_distiller import (
+    build_paired_modeling_context,
+    sanitize_paired_stem,
+    synthesize_or_load_rfc_style_slice,
+)
 from rfc_llm.document_ingestion.rfc_toc_parser import parse_table_of_contents
 from rfc_llm.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
 from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
@@ -1295,9 +1299,10 @@ def run_rfc_translation_pipeline(
     )
 
     rfc_style_slice: Optional[str] = None
+    rfc_style_fidelity_audit: Optional[dict] = None
     if rfc_style:
         try:
-            rfc_style_slice, distill_meta = synthesize_or_load_rfc_style_slice(
+            candidate_rfc_style, distill_meta = synthesize_or_load_rfc_style_slice(
                 stem=paired_stem,
                 doc_id=rfc_number_str,
                 protocol_name=final_protocol_name,
@@ -1311,14 +1316,29 @@ def run_rfc_translation_pipeline(
                 max_tokens=distill_cfg.max_tokens if distill_cfg else (distill_max_tokens if distill_max_tokens is not None else global_max_tokens),
                 timeout=distill_cfg.timeout if distill_cfg else (distill_timeout if distill_timeout is not None else global_timeout),
             )
-            modeling_slice = rfc_style_slice
-            logger.info(
-                "Using --rfc-style slice (%s, %d chars, cache_hit=%s)",
-                distill_meta.get("run_rfc_style_path") or f"{paired_stem}__rfc_style.txt",
-                len(rfc_style_slice),
-                distill_meta.get("cache_hit", False),
-            )
+            rfc_style_fidelity_audit = distill_meta.get("fidelity_audit")
+            if distill_meta.get("fidelity_passed", True):
+                rfc_style_slice = candidate_rfc_style
+                modeling_slice = build_paired_modeling_context(rfc_style_slice, debloated_slice)
+                logger.info(
+                    "Using fidelity-verified --rfc-style + verbatim paired context (%s, %d + %d chars, recall=%.0f%%, cache_hit=%s)",
+                    distill_meta.get("run_rfc_style_path") or f"{paired_stem}__rfc_style.txt",
+                    len(rfc_style_slice),
+                    len(debloated_slice),
+                    float((rfc_style_fidelity_audit or {}).get("crypto_token_recall", 1.0)) * 100.0,
+                    distill_meta.get("cache_hit", False),
+                )
+            else:
+                logger.warning(
+                    "RFC-style distillation failed fidelity audit (%s); auto-falling back to $0 de-bloated verbatim slice.",
+                    "; ".join((rfc_style_fidelity_audit or {}).get("violations", [])),
+                )
+                rfc_style_slice = None
+                modeling_slice = debloated_slice
         except Exception as distill_exc:
+            from rfc_llm.cost_tracker import CostBudgetExceededError
+            if isinstance(distill_exc, CostBudgetExceededError):
+                raise
             logger.warning(
                 "RFC-style distillation failed (%s); falling back to $0 de-bloated slice.",
                 distill_exc,
