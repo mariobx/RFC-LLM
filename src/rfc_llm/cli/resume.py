@@ -49,6 +49,9 @@ class CpsaRunOptions:
     model: Optional[str] = None
     max_tokens: Optional[int] = None
     timeout: Optional[int] = None
+    reasoning_effort: Optional[str] = None
+    max_cost_usd: Optional[float] = None
+    max_batch_cost_usd: Optional[float] = None
 
     # Stage LLM overrides
     router_model: Optional[str] = None
@@ -62,6 +65,7 @@ class CpsaRunOptions:
     extract_model: Optional[str] = None
     extract_max_tokens: Optional[int] = None
     extract_timeout: Optional[int] = None
+    extract_reasoning_effort: Optional[str] = None
 
     query_model: Optional[str] = None
     query_max_tokens: Optional[int] = None
@@ -70,6 +74,7 @@ class CpsaRunOptions:
     repair_model: Optional[str] = None
     repair_max_tokens: Optional[int] = None
     repair_timeout: Optional[int] = None
+    repair_reasoning_effort: Optional[str] = None
 
     # MITRE CPSA binary timeouts
     cpsa_timeout: int = SYSTEM_CONFIG.CPSA_TIMEOUT_SECONDS
@@ -414,6 +419,15 @@ def _build_resume_command_string(
     timeout = _get_opt(args, "timeout")
     if timeout is not None:
         cmd.extend(["--timeout", str(int(timeout))])
+    reasoning_effort = _get_opt(args, "reasoning_effort")
+    if reasoning_effort:
+        cmd.extend(["--reasoning-effort", str(reasoning_effort)])
+    max_cost_usd = _get_opt(args, "max_cost_usd")
+    if max_cost_usd is not None:
+        cmd.extend(["--max-cost-usd", str(float(max_cost_usd))])
+    max_batch_cost_usd = _get_opt(args, "max_batch_cost_usd")
+    if max_batch_cost_usd is not None:
+        cmd.extend(["--max-batch-cost-usd", str(float(max_batch_cost_usd))])
 
     # Per-stage model flags
     router_model = _get_opt(args, "router_model")
@@ -457,6 +471,13 @@ def _build_resume_command_string(
         val = _get_opt(args, attr, *aliases)
         if val is not None:
             cmd.extend([flag, str(int(val))])
+
+    extract_effort = _get_opt(args, "extract_reasoning_effort", "extraction_reasoning_effort")
+    if extract_effort:
+        cmd.extend(["--extract-reasoning-effort", str(extract_effort)])
+    repair_effort = _get_opt(args, "repair_reasoning_effort")
+    if repair_effort:
+        cmd.extend(["--repair-reasoning-effort", str(repair_effort)])
 
     # MITRE CPSA binary timeout overrides (only emit when non-default)
     cpsa_timeout = _get_opt(args, "cpsa_timeout")
@@ -552,6 +573,9 @@ def _save_run_manifest_and_last_run(
             "model": _get_opt(args, "model"),
             "max_tokens": _get_opt(args, "max_tokens"),
             "timeout": _get_opt(args, "timeout"),
+            "reasoning_effort": _get_opt(args, "reasoning_effort"),
+            "max_cost_usd": _get_opt(args, "max_cost_usd"),
+            "max_batch_cost_usd": _get_opt(args, "max_batch_cost_usd"),
             "router_model": _get_opt(args, "router_model"),
             "router_max_tokens": _get_opt(args, "router_max_tokens"),
             "router_timeout": _get_opt(args, "router_timeout"),
@@ -561,12 +585,14 @@ def _save_run_manifest_and_last_run(
             "extract_model": extract_model,
             "extract_max_tokens": extract_max_tokens,
             "extract_timeout": extract_timeout,
+            "extract_reasoning_effort": _get_opt(args, "extract_reasoning_effort", "extraction_reasoning_effort"),
             "query_model": _get_opt(args, "query_model"),
             "query_max_tokens": _get_opt(args, "query_max_tokens"),
             "query_timeout": _get_opt(args, "query_timeout"),
             "repair_model": _get_opt(args, "repair_model"),
             "repair_max_tokens": _get_opt(args, "repair_max_tokens"),
             "repair_timeout": _get_opt(args, "repair_timeout"),
+            "repair_reasoning_effort": _get_opt(args, "repair_reasoning_effort"),
             "cpsa_timeout": int(_get_opt(args, "cpsa_timeout", default=SYSTEM_CONFIG.CPSA_TIMEOUT_SECONDS)),
             "roletran_timeout": int(_get_opt(args, "roletran_timeout", default=SYSTEM_CONFIG.ROLETRAN_TIMEOUT_SECONDS)),
             "rfc_style": bool(getattr(args, "rfc_style", False)),

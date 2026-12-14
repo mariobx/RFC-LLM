@@ -15,11 +15,14 @@ from pydantic_settings import BaseSettings
 __all__ = [
     "STAGE_DEFAULT_TEMPERATURES",
     "STAGE_DEFAULT_TIMEOUTS",
+    "STAGE_SAFE_CLOUD_MAX_TOKENS",
     "StageName",
     "StageLLMConfig",
     "SystemEnvironmentConfig",
     "SYSTEM_CONFIG",
     "resolve_runtime_paths",
+    "step_down_reasoning_effort",
+    "complete_llm_request",
 ]
 
 # Suppress third-party LiteLLM verbosity, debug info, and deprecation warnings
@@ -103,6 +106,30 @@ STAGE_DEFAULT_TEMPERATURES: Dict[str, Optional[float]] = {
     "split": 0.0,
 }
 
+# Safe cloud output-token caps applied at request time when max_tokens is omitted, preventing
+# uncapped reasoning models (e.g., 943k output ceilings) from hitting proxy stream timeouts.
+STAGE_SAFE_CLOUD_MAX_TOKENS: Dict[str, int] = {
+    "extract": 65536,
+    "repair": 32768,
+    "distill": 16384,
+}
+
+_EFFORT_LADDER: Dict[str, Optional[str]] = {
+    "max": "xhigh",
+    "xhigh": "high",
+    "high": "medium",
+    "medium": "low",
+    "low": None,
+}
+
+
+def step_down_reasoning_effort(current: Optional[str]) -> Optional[str]:
+    """Steps a reasoning effort string down one notch (max->xhigh->high->medium->low->None)."""
+    if not current or not str(current).strip():
+        return None
+    norm = str(current).strip().lower()
+    return _EFFORT_LADDER.get(norm, "low" if norm != "low" else None)
+
 # Safe fallback only for direct Anthropic API calls when litellm cannot resolve a model's output cap
 _ANTHROPIC_FALLBACK_MAX_TOKENS = 8192
 
@@ -115,6 +142,7 @@ class StageLLMConfig(BaseModel):
     max_tokens: Optional[int] = None
     timeout: int = 3600
     temperature: Optional[float] = None
+    reasoning_effort: Optional[str] = None
 
 
 def _resolve_anthropic_default_max_tokens(model_name: str) -> int:
@@ -230,8 +258,10 @@ class SystemEnvironmentConfig(BaseSettings):
         timeout: Optional[int] = None,
         global_timeout: Optional[int] = None,
         temperature: Optional[float] = None,
+        reasoning_effort: Optional[str] = None,
+        global_reasoning_effort: Optional[str] = None,
     ) -> StageLLMConfig:
-        """Resolves model, max_tokens (None = model default), timeout, and temperature for a stage."""
+        """Resolves model, max_tokens (None = model default), timeout, temperature, and reasoning_effort for a stage."""
         resolved_model = self.resolve_model(stage, stage_model=model, global_model=global_model)
         if max_tokens is not None and max_tokens > 0:
             resolved_max_tokens: Optional[int] = int(max_tokens)
@@ -252,12 +282,15 @@ class SystemEnvironmentConfig(BaseSettings):
             if temperature is not None
             else STAGE_DEFAULT_TEMPERATURES.get(stage)
         )
+        raw_effort = reasoning_effort if (reasoning_effort and str(reasoning_effort).strip()) else global_reasoning_effort
+        resolved_effort = str(raw_effort).strip().lower() if (raw_effort and str(raw_effort).strip()) else None
         return StageLLMConfig(
             stage=stage,
             model=resolved_model,
             max_tokens=resolved_max_tokens,
             timeout=resolved_timeout,
             temperature=resolved_temp,
+            reasoning_effort=resolved_effort,
         )
 
     def get_llm_kwargs(
@@ -266,6 +299,7 @@ class SystemEnvironmentConfig(BaseSettings):
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         json_mode: bool = False,
+        reasoning_effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Returns provider-specific arguments (API keys, base URLs, sampling) for LiteLLM.
 
@@ -281,6 +315,9 @@ class SystemEnvironmentConfig(BaseSettings):
 
         if temperature is not None:
             kwargs["temperature"] = float(temperature)
+
+        if reasoning_effort and str(reasoning_effort).strip():
+            kwargs["reasoning_effort"] = str(reasoning_effort).strip().lower()
 
         is_local_provider = model_name.startswith("strata/") or model_name.startswith("ollama/")
         if json_mode and not is_local_provider:
@@ -315,3 +352,57 @@ class SystemEnvironmentConfig(BaseSettings):
 
 # Global singleton instance
 SYSTEM_CONFIG = SystemEnvironmentConfig()
+
+
+def complete_llm_request(
+    llm_kwargs: Dict[str, Any],
+    *,
+    messages: List[Dict[str, Any]],
+    timeout: int,
+    num_retries: int = 0,
+    completion_fn: Any = None,
+    stage: Optional[str] = None,
+    prefer_stream: bool = False,
+) -> Any:
+    """Executes `litellm.completion` with cost-budget enforcement, safe cloud max_tokens caps,
+    and automatic SSE streaming for cloud long-running stages (`extract`, `repair`, `distill`)
+    or explicit `reasoning_effort` calls so proxies do not drop idle TTFB connections.
+    """
+    from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
+
+    GLOBAL_COST_TRACKER.check_budget_or_raise()
+
+    call_kwargs = dict(llm_kwargs)
+    model_str = str(call_kwargs.get("model") or "")
+    api_base = str(call_kwargs.get("api_base") or "")
+    is_local = (
+        model_str.startswith(("ollama/", "strata/", "openai/strata/"))
+        or "localhost" in api_base
+        or "127.0.0.1" in api_base
+        or ":11434" in api_base
+        or ":11435" in api_base
+    )
+
+    if not is_local and "max_tokens" not in call_kwargs and stage in STAGE_SAFE_CLOUD_MAX_TOKENS:
+        call_kwargs["max_tokens"] = STAGE_SAFE_CLOUD_MAX_TOKENS[stage]
+
+    use_stream = (not is_local) and (
+        bool(call_kwargs.get("reasoning_effort"))
+        or prefer_stream
+        or stage in ("extract", "repair", "distill")
+    )
+    if use_stream:
+        call_kwargs["stream"] = True
+        call_kwargs["stream_options"] = {"include_usage": True}
+
+    fn = completion_fn or litellm.completion
+    resp = fn(
+        **call_kwargs,
+        messages=messages,
+        timeout=timeout,
+        num_retries=num_retries,
+    )
+    if use_stream and not hasattr(resp, "choices"):
+        chunks = list(resp)
+        return litellm.stream_chunk_builder(chunks)
+    return resp

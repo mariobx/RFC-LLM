@@ -22,7 +22,7 @@ from rfc_llm.prompt_loader import (
     PROMPT_RFC_STYLE_DISTILLER,
     load_prompt,
 )
-from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG, complete_llm_request
 
 logger = get_pipeline_logger("rfc_style_distiller")
 
@@ -219,13 +219,16 @@ def synthesize_or_load_rfc_style_slice(
             max_tokens=cfg.max_tokens,
             json_mode=False,
         )
-        response = litellm.completion(
-            **llm_kwargs,
+        response = complete_llm_request(
+            llm_kwargs,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             timeout=cfg.timeout,
+            num_retries=0,
+            completion_fn=litellm.completion,
+            stage="distill",
         )
         from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
         GLOBAL_COST_TRACKER.record_llm_call(response, role="distiller", model_name=model_name, stage=1)

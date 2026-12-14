@@ -136,6 +136,8 @@ def _try_resolve_stage_llm_config(
     global_max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
     global_timeout: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
+    global_reasoning_effort: Optional[str] = None,
 ) -> Optional[StageLLMConfig]:
     """Resolves stage LLM config when a model is configured, returning None if unset."""
     try:
@@ -147,6 +149,8 @@ def _try_resolve_stage_llm_config(
             global_max_tokens=global_max_tokens,
             timeout=timeout,
             global_timeout=global_timeout,
+            reasoning_effort=reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
     except ValueError:
         return None
@@ -167,6 +171,8 @@ def _run_roletran_self_healing_loop(
     roletran_timeout: Optional[int] = None,
     global_max_tokens: Optional[int] = None,
     global_timeout: Optional[int] = None,
+    repair_reasoning_effort: Optional[str] = None,
+    global_reasoning_effort: Optional[str] = None,
 ) -> Tuple[CPSAProtocolSpecification, Path, RoletranVerificationResult, dict]:
     """Executes Stage 4 Roletran Check and Stage 5 Self-Healing Loop with cycle-aware RAG repair."""
     effective_roletran_timeout = (
@@ -255,6 +261,8 @@ def _run_roletran_self_healing_loop(
             global_max_tokens=global_max_tokens,
             timeout=repair_timeout,
             global_timeout=global_timeout,
+            reasoning_effort=repair_reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
         try:
             live_query_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
@@ -314,6 +322,7 @@ def _run_roletran_self_healing_loop(
                 timeout=live_repair_cfg.timeout,
                 query_max_tokens=live_query_cfg.max_tokens,
                 query_timeout=live_query_cfg.timeout,
+                reasoning_effort=live_repair_cfg.reasoning_effort,
             )
             scm_path = emit_cpsa_scheme(protocol_ast, target_output_dir, filename_prefix=stable_stem)
             GLOBAL_EVENT_BUS.emit(
@@ -348,6 +357,7 @@ def _run_roletran_self_healing_loop(
                 "passed_after_repair": roletran_result.is_executable,
             })
         except Exception as repair_error:
+            from rfc_llm.cost_tracker import CostBudgetExceededError
             logger.error("Self-healing repair exception on attempt %d: %s", attempt, repair_error)
             repair_attempts_log.append({
                 "attempt_number": attempt,
@@ -363,6 +373,9 @@ def _run_roletran_self_healing_loop(
                 "repair_exception": str(repair_error),
                 "passed_after_repair": False,
             })
+            if isinstance(repair_error, CostBudgetExceededError):
+                logger.warning("Cost budget circuit breaker tripped during Stage 5 repair; halting repair loop.")
+                break
             time.sleep(2)
             continue
 
@@ -411,6 +424,8 @@ def _run_mitre_solver_self_healing_loop(
     roletran_timeout: Optional[int] = None,
     global_max_tokens: Optional[int] = None,
     global_timeout: Optional[int] = None,
+    repair_reasoning_effort: Optional[str] = None,
+    global_reasoning_effort: Optional[str] = None,
 ) -> Tuple[CPSAProtocolSpecification, Path, Optional[CPSABuildArtifacts], int, Optional[str], dict]:
     """Executes Stage 6 CPSA Compilation and shape realization with cycle-aware RAG self-healing."""
     effective_cpsa_timeout = (
@@ -493,6 +508,8 @@ def _run_mitre_solver_self_healing_loop(
                     global_max_tokens=global_max_tokens,
                     timeout=repair_timeout,
                     global_timeout=global_timeout,
+                    reasoning_effort=repair_reasoning_effort,
+                    global_reasoning_effort=global_reasoning_effort,
                 )
                 try:
                     live_query_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
@@ -559,6 +576,7 @@ def _run_mitre_solver_self_healing_loop(
                         timeout=live_repair_cfg.timeout,
                         query_max_tokens=live_query_cfg.max_tokens,
                         query_timeout=live_query_cfg.timeout,
+                        reasoning_effort=live_repair_cfg.reasoning_effort,
                     )
                     scm_path = emit_cpsa_scheme(protocol_ast, target_output_dir, filename_prefix=stable_stem)
                     GLOBAL_EVENT_BUS.emit(
@@ -591,6 +609,7 @@ def _run_mitre_solver_self_healing_loop(
                         "passed_after_repair": False,
                     })
                 except Exception as repair_error:
+                    from rfc_llm.cost_tracker import CostBudgetExceededError
                     logger.error("Build self-healing exception on attempt %d: %s", build_attempt, repair_error)
                     solver_attempts_log.append({
                         "attempt_number": build_attempt,
@@ -606,6 +625,10 @@ def _run_mitre_solver_self_healing_loop(
                         "repair_exception": str(repair_error),
                         "passed_after_repair": False,
                     })
+                    if isinstance(repair_error, CostBudgetExceededError):
+                        logger.warning("Cost budget circuit breaker tripped during Stage 6 repair; halting repair loop.")
+                        last_build_error = str(repair_error)
+                        break
                     time.sleep(2)
                     continue
             else:
@@ -649,6 +672,9 @@ def run_rfc_translation_pipeline(
     repair_timeout: Optional[int] = None,
     cpsa_timeout: Optional[int] = None,
     roletran_timeout: Optional[int] = None,
+    global_reasoning_effort: Optional[str] = None,
+    extraction_reasoning_effort: Optional[str] = None,
+    repair_reasoning_effort: Optional[str] = None,
 ) -> PipelineExecutionSummary:
     """Executes the end-to-end RFC to formally verified MITRE CPSA synthesis pipeline."""
     start_time = time.time()
@@ -686,6 +712,8 @@ def run_rfc_translation_pipeline(
         global_max_tokens=global_max_tokens,
         timeout=extraction_timeout,
         global_timeout=global_timeout,
+        reasoning_effort=extraction_reasoning_effort,
+        global_reasoning_effort=global_reasoning_effort,
     )
     repair_cfg = _try_resolve_stage_llm_config(
         "repair",
@@ -695,6 +723,8 @@ def run_rfc_translation_pipeline(
         global_max_tokens=global_max_tokens,
         timeout=repair_timeout,
         global_timeout=global_timeout,
+        reasoning_effort=repair_reasoning_effort,
+        global_reasoning_effort=global_reasoning_effort,
     )
     query_cfg = _try_resolve_stage_llm_config(
         "query",
@@ -1234,6 +1264,7 @@ def run_rfc_translation_pipeline(
                 model=extraction_cfg.model if extraction_cfg else (extraction_model or global_model),
                 max_tokens=extraction_cfg.max_tokens if extraction_cfg else (extraction_max_tokens if extraction_max_tokens is not None else global_max_tokens),
                 timeout=extraction_cfg.timeout if extraction_cfg else (extraction_timeout if extraction_timeout is not None else global_timeout),
+                reasoning_effort=extraction_cfg.reasoning_effort if extraction_cfg else (extraction_reasoning_effort or global_reasoning_effort),
             )
             # Immediately persist Stage 2 AST checkpoint to disk before Stage 3 (cpsa4json) runs
             initial_ast_path.write_text(protocol_ast.model_dump_json(indent=2), encoding="utf-8")
@@ -1517,6 +1548,8 @@ def run_rfc_translation_pipeline(
             roletran_timeout=roletran_timeout,
             global_max_tokens=global_max_tokens,
             global_timeout=global_timeout,
+            repair_reasoning_effort=repair_cfg.reasoning_effort if repair_cfg else repair_reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
 
         # -------------------------------------------------------------------------
@@ -1539,6 +1572,8 @@ def run_rfc_translation_pipeline(
             roletran_timeout=roletran_timeout,
             global_max_tokens=global_max_tokens,
             global_timeout=global_timeout,
+            repair_reasoning_effort=repair_cfg.reasoning_effort if repair_cfg else repair_reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
     except Exception as downstream_exc:
         last_build_error = f"Stage 3-6 toolchain error: {downstream_exc}"

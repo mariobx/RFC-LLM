@@ -28,7 +28,7 @@ from rfc_llm.rag_retriever_client import (
 from rfc_llm.semantic_extraction.constrained_protocol_extractor import (
     ensure_three_point_of_view_skeletons,
 )
-from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG, complete_llm_request, step_down_reasoning_effort
 from rfc_llm.verification_engine.snowball_autopsy import is_snowball_state_error
 
 logger = get_pipeline_logger("diagnostic_repair")
@@ -127,6 +127,7 @@ def repair_protocol_specification(
     timeout: Optional[int] = None,
     query_max_tokens: Optional[int] = None,
     query_timeout: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> CPSAProtocolSpecification:
     """Uses Two-Speed Pinned Header + Agentic CPSA Knowledge Base Searcher to patch a failing CPSAProtocolSpecification."""
     repair_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
@@ -134,12 +135,14 @@ def repair_protocol_specification(
         model=model,
         max_tokens=max_tokens,
         timeout=timeout,
+        reasoning_effort=reasoning_effort,
     )
     model_name = repair_cfg.model
     logger.info(
-        "Executing repair for stage '%s' using %s (cycle_detected=%s, use_agentic_searcher=%s) with diagnostic: %s",
+        "Executing repair for stage '%s' using %s%s (cycle_detected=%s, use_agentic_searcher=%s) with diagnostic: %s",
         failure_stage,
         model_name,
+        f" [reasoning_effort={repair_cfg.reasoning_effort}]" if repair_cfg.reasoning_effort else "",
         cycle_detected,
         use_agentic_searcher,
         error_diagnostic,
@@ -258,6 +261,7 @@ def repair_protocol_specification(
     )
 
     response = None
+    active_effort = repair_cfg.reasoning_effort
     for retry_idx in range(4):
         effective_temp = (
             max(0.5, sampling_temperature or 0.0)
@@ -269,16 +273,19 @@ def repair_protocol_specification(
             temperature=effective_temp,
             max_tokens=repair_cfg.max_tokens,
             json_mode=True,
+            reasoning_effort=active_effort,
         )
         try:
-            response = litellm.completion(
-                **llm_kwargs,
+            response = complete_llm_request(
+                llm_kwargs,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
                 timeout=repair_cfg.timeout,
                 num_retries=0,
+                completion_fn=litellm.completion,
+                stage="repair",
             )
             from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
             GLOBAL_COST_TRACKER.record_llm_call(
@@ -287,6 +294,19 @@ def repair_protocol_specification(
                 model_name=model_name,
                 stage=5 if failure_stage == "roletran" else 6,
             )
+            raw_probe = (response.choices[0].message.content or "").strip() if getattr(response, "choices", None) else ""
+            if (not raw_probe or raw_probe == "{}") and retry_idx < 3:
+                next_effort = step_down_reasoning_effort(active_effort)
+                logger.warning(
+                    "Repair retry %d returned thinking-starved empty JSON (%r) at effort=%s; "
+                    "stepping down to effort=%s...",
+                    retry_idx + 1,
+                    raw_probe,
+                    active_effort,
+                    next_effort,
+                )
+                active_effort = next_effort
+                continue
             break
         except Exception as exc:
             err_msg = str(exc)
