@@ -892,24 +892,31 @@ def test_deterministic_ast_prenormalizer_quotes_tags_infers_names_and_inputs(tmp
         )
 
     # 1. Omitting (ltk server_id peer_id) from inputs MUST NOT silently auto-inject the secret key
-    missing_key_scm = emit_cpsa_scheme(_build_spec(["ch"]), tmp_path / "missing_key")
-    missing_key_text = missing_key_scm.read_text(encoding="utf-8")
-    assert "(inputs ch)" in missing_key_text
-    if SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
-        assert not verify_role_executability(missing_key_scm).is_executable
+    missing_spec = _build_spec(["ch"])
+    missing_role_json = missing_spec.to_cpsa_json_payload()[1][3]
+    assert ["inputs", "ch"] in missing_role_json
+    if SYSTEM_CONFIG.CPSA4JSON_BIN.exists():
+        missing_key_scm = emit_cpsa_scheme(missing_spec, tmp_path / "missing_key")
+        missing_key_text = missing_key_scm.read_text(encoding="utf-8")
+        assert "(inputs ch)" in missing_key_text
+        if SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
+            assert not verify_role_executability(missing_key_scm).is_executable
 
     # 2. Explicitly declaring (ltk server_id peer_id) in inputs passes roletran cleanly
     spec = _build_spec(["ch", ["ltk", "server_id", "peer_id"]])
-    scm_path = emit_cpsa_scheme(spec, tmp_path / "explicit_key")
-    scm_text = scm_path.read_text(encoding="utf-8")
-    assert '"1"' in scm_text
-    assert '"SAKE_CHALLENGE"' in scm_text
-    assert "server_id peer_id name" in scm_text
-    assert "(inputs ch (ltk server_id peer_id))" in scm_text
+    explicit_role_json = spec.to_cpsa_json_payload()[1][3]
+    assert ["inputs", "ch", ["ltk", "server_id", "peer_id"]] in explicit_role_json
+    if SYSTEM_CONFIG.CPSA4JSON_BIN.exists():
+        scm_path = emit_cpsa_scheme(spec, tmp_path / "explicit_key")
+        scm_text = scm_path.read_text(encoding="utf-8")
+        assert '"1"' in scm_text
+        assert '"SAKE_CHALLENGE"' in scm_text
+        assert "server_id peer_id name" in scm_text
+        assert "(inputs ch (ltk server_id peer_id))" in scm_text
 
-    if SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
-        rt_res = verify_role_executability(scm_path)
-        assert rt_res.is_executable, f"Expected roletran PASS, got: {rt_res.raw_stderr}"
+        if SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
+            rt_res = verify_role_executability(scm_path)
+            assert rt_res.is_executable, f"Expected roletran PASS, got: {rt_res.raw_stderr}"
 
 
 def test_compute_ast_hash_ignores_role_comment_and_descriptions():

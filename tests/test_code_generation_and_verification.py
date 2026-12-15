@@ -22,6 +22,7 @@ _MITRE_BINARIES_AVAILABLE = all(
     bin_path.exists()
     for bin_path in (
         SYSTEM_CONFIG.CPSA4_BIN,
+        SYSTEM_CONFIG.CPSA4JSON_BIN,
         SYSTEM_CONFIG.CPSA4ROLETRAN_BIN,
         SYSTEM_CONFIG.CPSA4SHAPES_BIN,
         SYSTEM_CONFIG.CPSA4INIT_BIN,
@@ -109,6 +110,7 @@ def unexecutable_spec() -> CPSAProtocolSpecification:
     )
 
 
+@pytest.mark.skipif(not _MITRE_BINARIES_AVAILABLE, reason="MITRE CPSA 4.4.9 binaries not installed")
 def test_scheme_emitter_generates_valid_scm(tmp_path: Path, valid_unilateral_spec: CPSAProtocolSpecification):
     scm_path = emit_cpsa_scheme(valid_unilateral_spec, tmp_path)
     assert scm_path.exists()
@@ -178,8 +180,8 @@ def test_compiler_diagnostic_repair_patches_spec(monkeypatch, tmp_path: Path, un
     )
 
     assert ["invk", "k"] in repaired_spec.roles[0].inputs
-    scm_path = emit_cpsa_scheme(repaired_spec, tmp_path)
     if _MITRE_BINARIES_AVAILABLE:
+        scm_path = emit_cpsa_scheme(repaired_spec, tmp_path)
         res = verify_role_executability(scm_path)
         assert res.is_executable is True
 

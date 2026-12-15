@@ -70,6 +70,7 @@ _MITRE_BINARIES_AVAILABLE = all(
     bin_path.exists()
     for bin_path in (
         SYSTEM_CONFIG.CPSA4_BIN,
+        SYSTEM_CONFIG.CPSA4JSON_BIN,
         SYSTEM_CONFIG.CPSA4ROLETRAN_BIN,
         SYSTEM_CONFIG.CPSA4SHAPES_BIN,
         SYSTEM_CONFIG.CPSA4INIT_BIN,
@@ -269,11 +270,14 @@ def test_complete_llm_request_applies_safe_cloud_cap_and_streaming():
 
 def test_first_class_herald_options_emit_valid_mitre_scm_and_preserve_in_dpo(tmp_path: Path):
     spec = _make_clean_symmetric_auth_spec()
-    scm_path = emit_cpsa_scheme(spec, tmp_path)
-    scm_text = scm_path.read_text(encoding="utf-8")
-    assert "(try-old-strands)" in scm_text
-    assert "(bound 14)" in scm_text
+    herald_form = spec.to_cpsa_json_payload()[0]
+    assert ["try-old-strands"] in herald_form
+    assert ["bound", 14] in herald_form
     if _MITRE_BINARIES_AVAILABLE:
+        scm_path = emit_cpsa_scheme(spec, tmp_path)
+        scm_text = scm_path.read_text(encoding="utf-8")
+        assert "(try-old-strands)" in scm_text
+        assert "(bound 14)" in scm_text
         assert verify_role_executability(scm_path).is_executable is True
 
     # On timeout_snowball errors, DPO preserves real herald option diff while harmonizing title

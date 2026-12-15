@@ -32,7 +32,7 @@ jobs:
 
       - name: Install package and dev dependencies
         run: |
-          uv venv --python "${{ matrix.python-version }}"
+          uv venv --clear --python "${{ matrix.python-version }}"
           uv pip install --python .venv/bin/python -e ".[dev]"
 
       - name: Run test suite
