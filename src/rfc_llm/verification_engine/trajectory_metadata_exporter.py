@@ -279,29 +279,24 @@ def extract_shape_analysis_sentences(txt_path: Optional[Path]) -> List[str]:
     """Runs `cpsa4sas` on `<stem>.txt` (CPSA Primer §17, Spec Appendix C) to extract
     first-order coherent logic `(defgoal ...)` Shape Analysis Sentences for each POV.
     """
-    if not txt_path or not txt_path.exists():
-        return []
-    sas_bin = getattr(SYSTEM_CONFIG, "CPSA4SAS_BIN", None)
-    if not sas_bin or not Path(sas_bin).exists():
+    if not txt_path or not Path(txt_path).exists():
         return []
     try:
-        raw_txt = txt_path.read_text(encoding="utf-8", errors="replace")
-        proc = subprocess.run(
-            [str(sas_bin)],
-            input=raw_txt,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+        from rfc_llm.verification_engine.mitre_toolchain_extras import (
+            extract_shape_analysis_sentences as _extract_sas_report,
         )
-        if proc.returncode != 0 or not proc.stdout:
+
+        report = _extract_sas_report(Path(txt_path), algebra=None)
+        if not report.executed:
+            logger.debug(
+                "extract_shape_analysis_sentences returned 0 formulas for %s (error=%s)",
+                txt_path,
+                report.error,
+            )
             return []
-        goals: List[str] = []
-        for block in split_top_level_sexprs(proc.stdout):
-            if block.startswith("(defgoal"):
-                goals.append(block)
-        return goals
-    except Exception:
+        return [f.goal_sexpr for f in report.formulas]
+    except Exception as exc:
+        logger.debug("extract_shape_analysis_sentences failed for %s: %s", txt_path, exc)
         return []
 
 
@@ -575,10 +570,37 @@ def analyze_shapes_txt(shapes_txt_path: Optional[Path]) -> Dict[str, Any]:
     }
 
 
+def _normalize_sas_formulas_for_findings(sas_formulas: Optional[List[Any]]) -> List[str]:
+    """Normalizes raw `(defgoal ...)` strings or parsed `SASFormula` dicts/models into S-expr strings."""
+    if not sas_formulas:
+        return []
+    normalized: List[str] = []
+    for item in sas_formulas:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned:
+                normalized.append(cleaned)
+        elif isinstance(item, dict):
+            sexpr = item.get("goal_sexpr") or item.get("formula") or item.get("summary")
+            if isinstance(sexpr, str) and sexpr.strip():
+                normalized.append(sexpr.strip())
+            elif item:
+                normalized.append(json.dumps(item, sort_keys=True))
+        elif hasattr(item, "goal_sexpr"):
+            sexpr = getattr(item, "goal_sexpr", None)
+            if isinstance(sexpr, str) and sexpr.strip():
+                normalized.append(sexpr.strip())
+        elif item is not None:
+            text = str(item).strip()
+            if text:
+                normalized.append(text)
+    return normalized
+
+
 def compute_security_findings(
     shapes_analysis: Dict[str, Any],
     exploration_telemetry: Optional[Dict[str, Any]] = None,
-    sas_formulas: Optional[List[str]] = None,
+    sas_formulas: Optional[List[Any]] = None,
     auth_only_rationale: Optional[str] = None,
     goal_verification: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -870,7 +892,12 @@ def compute_security_findings(
         "displacements": 0,
         "added_listeners": 0,
     }
-    sas_list = sas_formulas or []
+    sas_list = _normalize_sas_formulas_for_findings(sas_formulas)
+    logger.debug(
+        "compute_security_findings: normalized %d SAS formula(s) from %d raw input entry(ies)",
+        len(sas_list),
+        len(sas_formulas) if sas_formulas else 0,
+    )
 
     return {
         "role_executability": role_executability,
@@ -1178,6 +1205,7 @@ def write_trajectory_metadata_bundle(
     paired_stem: Optional[str] = None,
     goal_verification: Optional[Dict[str, Any]] = None,
     rfc_style_fidelity_audit: Optional[Dict[str, Any]] = None,
+    sas_report: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Computes programmatic CPSA verification metrics, prepends `.scm` metadata headers,
     and writes `<protocol_stem>_trajectory.json` into `output_dir`.
@@ -1195,7 +1223,47 @@ def write_trajectory_metadata_bundle(
         and o.get("root_label") is not None
     ]
     exploration_telemetry = analyze_exploration_txt(trace_txt_path, dead_root_labels=dead_root_labels)
-    sas_formulas = extract_shape_analysis_sentences(trace_txt_path) if solver_passed else []
+
+    effective_sas_report: Optional[Dict[str, Any]] = None
+    if sas_report is not None:
+        if hasattr(sas_report, "model_dump"):
+            effective_sas_report = sas_report.model_dump()
+        elif isinstance(sas_report, dict):
+            effective_sas_report = dict(sas_report)
+    elif solver_passed and trace_txt_path and trace_txt_path.exists():
+        try:
+            from rfc_llm.verification_engine.mitre_toolchain_extras import (
+                extract_shape_analysis_sentences as _extract_sas_report,
+            )
+
+            expected_sas_path = output_dir / f"{trace_txt_path.stem}_sas.txt"
+            effective_sas_report = _extract_sas_report(
+                trace_txt_path,
+                algebra=None,
+                output_path=expected_sas_path,
+            ).model_dump()
+        except Exception as sas_exc:
+            logger.warning("SAS extraction skipped during trajectory export: %s", sas_exc)
+            effective_sas_report = None
+
+    sas_formulas_for_output: List[Any] = []
+    if isinstance(effective_sas_report, dict) and effective_sas_report.get("formulas"):
+        for entry in effective_sas_report["formulas"]:
+            if hasattr(entry, "model_dump"):
+                sas_formulas_for_output.append(entry.model_dump())
+            else:
+                sas_formulas_for_output.append(entry)
+    elif solver_passed and trace_txt_path and trace_txt_path.exists() and effective_sas_report is None:
+        sas_formulas_for_output = extract_shape_analysis_sentences(trace_txt_path)
+
+    logger.debug(
+        "Hydrated %d SAS formula(s) for %s (report_executed=%s, algebra=%s)",
+        len(sas_formulas_for_output),
+        rfc_id,
+        bool(effective_sas_report.get("executed")) if isinstance(effective_sas_report, dict) else False,
+        effective_sas_report.get("algebra") if isinstance(effective_sas_report, dict) else None,
+    )
+
     effective_goal_verification = goal_verification
     if effective_goal_verification is None and solver_passed and final_scm_path and final_scm_path.exists():
         try:
@@ -1211,7 +1279,7 @@ def write_trajectory_metadata_bundle(
     security_findings = compute_security_findings(
         shapes_analysis=shapes_analysis,
         exploration_telemetry=exploration_telemetry,
-        sas_formulas=sas_formulas,
+        sas_formulas=sas_formulas_for_output,
         auth_only_rationale=final_spec.auth_only_rationale if final_spec else None,
         goal_verification=effective_goal_verification,
     )
@@ -1316,6 +1384,8 @@ def write_trajectory_metadata_bundle(
             "final_ast": final_spec.model_dump() if final_spec else None,
             "final_scm_with_header": final_scm_with_header or None,
             "distilled_shapes_txt": distilled_shapes_content,
+            "shape_analysis_sentences": sas_formulas_for_output,
+            "sas_report": effective_sas_report,
         },
     }
 
@@ -1323,11 +1393,12 @@ def write_trajectory_metadata_bundle(
         json.dump(payload, handle, indent=2)
 
     logger.info(
-        "Wrote trajectory metadata (%s, auth=%s, secrecy=%s, shapes=%d) to %s",
+        "Wrote trajectory metadata (%s, auth=%s, secrecy=%s, shapes=%d, sas=%d) to %s",
         quality_assessment["quality_tier"],
         security_findings["authentication_profile"],
         security_findings["secrecy_status"],
         shapes_analysis["total_realized_shapes"],
+        security_findings["shape_analysis_sentences_count"],
         trajectory_path,
     )
     return trajectory_path

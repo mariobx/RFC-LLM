@@ -163,6 +163,34 @@ def _resolve_anthropic_default_max_tokens(model_name: str) -> int:
     return _ANTHROPIC_FALLBACK_MAX_TOKENS
 
 
+_logger = logging.getLogger("rfc_llm.system_config")
+
+_MITRE_BINARY_ATTR_MAP: Dict[str, str] = {
+    "cpsa4": "CPSA4_BIN",
+    "cpsa4json": "CPSA4JSON_BIN",
+    "cpsa4roletran": "CPSA4ROLETRAN_BIN",
+    "cpsa4init": "CPSA4INIT_BIN",
+    "cpsa4shapes": "CPSA4SHAPES_BIN",
+    "cpsa4graph": "CPSA4GRAPH_BIN",
+    "cpsa4pp": "CPSA4PP_BIN",
+    "cpsa4diff": "CPSA4DIFF_BIN",
+    "cpsa4sas": "CPSA4SAS_BIN",
+    "cpsa4prot": "CPSA4PROT_BIN",
+    "cpsa4goalsat": "CPSA4GOALSAT_BIN",
+}
+
+
+def _default_mitre_bin(name: str) -> Path:
+    """Returns default `~/.cabal/bin/<name>`, falling back to `shutil.which(name)` if present on PATH."""
+    cabal_candidate = Path.home() / ".cabal" / "bin" / name
+    if cabal_candidate.exists() and os.access(cabal_candidate, os.X_OK):
+        return cabal_candidate
+    found_on_path = shutil.which(name)
+    if found_on_path:
+        return Path(found_on_path)
+    return cabal_candidate
+
+
 class SystemEnvironmentConfig(BaseSettings):
     """Global system file paths, external tool binaries, API credentials, and endpoints."""
 
@@ -183,9 +211,11 @@ class SystemEnvironmentConfig(BaseSettings):
     CPSA4INIT_BIN: Path = CABAL_BIN_DIR / "cpsa4init"
     CPSA4SHAPES_BIN: Path = CABAL_BIN_DIR / "cpsa4shapes"
     CPSA4GRAPH_BIN: Path = CABAL_BIN_DIR / "cpsa4graph"
-    CPSA4PROT_BIN: Path = CABAL_BIN_DIR / "cpsa4prot"
-    CPSA4SAS_BIN: Path = CABAL_BIN_DIR / "cpsa4sas"
-    CPSA4GOALSAT_BIN: Path = CABAL_BIN_DIR / "cpsa4goalsat"
+    CPSA4PP_BIN: Path = _default_mitre_bin("cpsa4pp")
+    CPSA4DIFF_BIN: Path = _default_mitre_bin("cpsa4diff")
+    CPSA4PROT_BIN: Path = _default_mitre_bin("cpsa4prot")
+    CPSA4SAS_BIN: Path = _default_mitre_bin("cpsa4sas")
+    CPSA4GOALSAT_BIN: Path = _default_mitre_bin("cpsa4goalsat")
 
     # Optional global fallback model slug (from .env or shell environment)
     RFC_LLM_MODEL: Optional[str] = os.getenv("RFC_LLM_MODEL")
@@ -225,6 +255,78 @@ class SystemEnvironmentConfig(BaseSettings):
                 continue
             found_on_path = shutil.which(bin_name)
             if found_on_path:
+                continue
+            missing.append(f"{bin_name} (expected at {bin_path})")
+        return missing
+
+    def resolve_mitre_binary(self, name: str) -> Optional[Path]:
+        """Resolves a MITRE CPSA binary by checking:
+        1. Configured `Path` attribute on `SystemEnvironmentConfig`
+        2. `shutil.which(name)` on `PATH`
+        3. `Path.home() / ".cabal" / "bin" / name`
+        """
+        bin_name = (name or "").strip()
+        if not bin_name:
+            _logger.debug("resolve_mitre_binary called with empty binary name")
+            return None
+
+        attr_name = _MITRE_BINARY_ATTR_MAP.get(bin_name) or _MITRE_BINARY_ATTR_MAP.get(bin_name.lower())
+        if attr_name is None and bin_name.endswith("_BIN") and hasattr(self, bin_name):
+            attr_name = bin_name
+            bin_name = bin_name[:-4].lower()
+
+        configured_path: Optional[Path] = None
+        if attr_name and hasattr(self, attr_name):
+            raw_cfg = getattr(self, attr_name)
+            if raw_cfg is not None:
+                configured_path = Path(raw_cfg)
+                if configured_path.is_file() and os.access(configured_path, os.X_OK):
+                    _logger.debug(
+                        "Resolved MITRE binary '%s' from SystemEnvironmentConfig.%s: %s",
+                        bin_name,
+                        attr_name,
+                        configured_path,
+                    )
+                    return configured_path
+                _logger.debug(
+                    "Configured MITRE binary '%s' at %s is missing or non-executable; checking PATH",
+                    bin_name,
+                    configured_path,
+                )
+
+        found_on_path = shutil.which(bin_name)
+        if found_on_path:
+            resolved_path = Path(found_on_path)
+            _logger.debug("Resolved MITRE binary '%s' from PATH: %s", bin_name, resolved_path)
+            return resolved_path
+
+        cabal_fallback = Path.home() / ".cabal" / "bin" / bin_name
+        if cabal_fallback.is_file() and os.access(cabal_fallback, os.X_OK):
+            _logger.debug("Resolved MITRE binary '%s' from cabal fallback: %s", bin_name, cabal_fallback)
+            return cabal_fallback
+
+        _logger.debug(
+            "MITRE binary '%s' not found (configured=%s, PATH=None, cabal_fallback=%s)",
+            bin_name,
+            configured_path,
+            cabal_fallback,
+        )
+        return None
+
+    def verify_extended_cpsa_toolchain(self) -> List[str]:
+        """Verifies extended MITRE CPSA 4.4.9 utility binaries (`cpsa4pp`, `cpsa4diff`,
+        `cpsa4sas`, `cpsa4prot`, `cpsa4goalsat`). Returns missing binary descriptions.
+        """
+        extended_bins = [
+            ("cpsa4pp", self.CPSA4PP_BIN),
+            ("cpsa4diff", self.CPSA4DIFF_BIN),
+            ("cpsa4sas", self.CPSA4SAS_BIN),
+            ("cpsa4prot", self.CPSA4PROT_BIN),
+            ("cpsa4goalsat", self.CPSA4GOALSAT_BIN),
+        ]
+        missing: List[str] = []
+        for bin_name, bin_path in extended_bins:
+            if self.resolve_mitre_binary(bin_name) is not None:
                 continue
             missing.append(f"{bin_name} (expected at {bin_path})")
         return missing
