@@ -16,4 +16,8 @@ Required RFC-Style Output Format:
 3. Message Formats & Cryptographic Computations
    - Bullet specification of each flight using exact source field names, encryption/signature/MAC constructions, and verification checks (`MUST`/`SHALL`).
 4. Key Derivation & Security State Rules
-   - Exact KDF labels/inputs/contexts, replay/freshness checks, and secret payloads established or transported.
+   - Exact multi-stage KDF and transcript-hash formulas (`TH_2`, `PRK_2e`, `KEYSTREAM_2`, TLS 1.3 schedules, labels, input order) preserved verbatim so downstream modeling uses `defmacro` rather than flattening derived keys into static keys.
+   - Replay/freshness checks and secret payloads established or transported.
+5. Transport Channel Assumptions & Security Considerations `[Src §...]`
+   - Exact transport requirements per flight (e.g., mandatory server-authenticated TLS/HTTPS -> confidential + authenticated channel vs cleartext/unauthenticated channel), preserving RFC 2119 modality verbatim.
+   - Concise verbatim quotes of claimed security goals (authentication, secrecy, agreement, freshness, replay resistance, channel binding) with `[Src §...]` citations for downstream `defgoal` verification.

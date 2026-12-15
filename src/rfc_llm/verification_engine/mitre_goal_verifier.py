@@ -26,6 +26,7 @@ __all__ = [
     "MITREGoalOutcome",
     "MITREGoalVerificationReport",
     "generate_mitre_goals_scm",
+    "synthesize_mitre_goals",
     "parse_goalsat_output",
     "execute_mitre_goal_verification",
 ]
@@ -35,6 +36,7 @@ _CPSA_RESERVED_TOKENS: Set[str] = {
     "exp", "gen", "mul", "rec", "one", "send", "recv", "load", "stor",
     "p", "prec", "leads-to", "non", "pnon", "uniq", "uniq-at", "ugen", "ugen-at",
     "conf", "auth", "fact", "gen-st", "and", "or", "false", "implies", "forall", "exists",
+    "=", "neq",
 }
 
 
@@ -42,10 +44,28 @@ class MITREGoalOutcome(BaseModel):
     """Result of evaluating a single MITRE CPSA 4.4.9 `(defgoal ...)` via `cpsa4` + `cpsa4goalsat`."""
 
     goal_index: int = Field(..., description="0-based goal index in `<stem>_goals.scm`")
-    goal_kind: Literal["authentication", "principal_agreement", "secrecy"]
+    goal_kind: Literal[
+        "authentication",
+        "principal_agreement",
+        "secrecy",
+        "agreement",
+        "freshness",
+        "replay_resistance",
+        "channel_binding",
+        "custom",
+    ]
+    goal_name: str = Field(default="", description="Goal identifier (populated for spec-extracted goals)")
     pov_role: str = Field(..., description="Point-of-view participant role tested by this goal")
     target_description: str = Field(..., description="Human-readable summary of the formal property tested")
     goal_sexpr: str = Field(..., description="Exact MITRE CPSA `(defgoal ...)` S-expression")
+    source: Literal["auto_synthesized", "spec_extracted"] = Field(
+        default="auto_synthesized",
+        description="Origin of this defgoal: auto_synthesized or spec_extracted from RFC Security Considerations.",
+    )
+    rfc_section_quote: str = Field(
+        default="",
+        description="Verbatim RFC Security Considerations quote motivating this goal (when spec_extracted).",
+    )
     root_label: Optional[int] = Field(default=None, description="CPSA root skeleton label reported by `cpsa4goalsat`")
     satisfied: bool = Field(default=False, description="True iff MITRE `cpsa4goalsat` proved the goal AND it is non-vacuous")
     raw_goalsat_satisfied: bool = Field(default=False, description="Raw `cpsa4goalsat` satisfaction before non-vacuity check")
@@ -228,24 +248,54 @@ def _parse_defprotocol(defproto_sexpr: str) -> Tuple[str, Dict[str, Dict[str, An
         role_name = parts[1]
         var_sorts: Dict[str, str] = {}
         trace_events: List[str] = []
+        non_orig: List[str] = []
+        pen_non_orig: List[str] = []
+        uniq_orig: List[str] = []
+        uniq_gen: List[str] = []
+        conf: List[str] = []
+        auth: List[str] = []
         for clause in parts[2:]:
             c_parts = _unwrap_sexpr(clause)
             if not c_parts:
                 continue
-            if c_parts[0] == "vars":
+            kw = c_parts[0]
+            if kw == "vars":
                 var_sorts = _parse_vars_clause(clause)
-            elif c_parts[0] == "trace":
+            elif kw == "trace":
                 trace_events = list(c_parts[1:])
+            elif kw == "non-orig":
+                non_orig.extend(c_parts[1:])
+            elif kw == "pen-non-orig":
+                pen_non_orig.extend(c_parts[1:])
+            elif kw == "uniq-orig":
+                uniq_orig.extend(c_parts[1:])
+            elif kw == "uniq-gen":
+                uniq_gen.extend(c_parts[1:])
+            elif kw == "conf":
+                conf.extend(c_parts[1:])
+            elif kw == "auth":
+                auth.extend(c_parts[1:])
         first_pos: Dict[str, int] = {}
+        first_dir: Dict[str, str] = {}
         for idx, ev in enumerate(trace_events):
+            ev_parts = _unwrap_sexpr(ev)
+            ev_dir = ev_parts[0] if ev_parts else ""
             for atom in _extract_atoms_in_sexpr(ev):
                 if atom in var_sorts and atom not in first_pos:
                     first_pos[atom] = idx
+                    first_dir[atom] = ev_dir
         roles[role_name] = {
             "role_name": role_name,
             "var_sorts": var_sorts,
             "trace_len": len(trace_events),
             "first_pos": first_pos,
+            "first_dir": first_dir,
+            "non_orig": non_orig,
+            "pen_non_orig": pen_non_orig,
+            "uniq_orig": uniq_orig,
+            "uniq_gen": uniq_gen,
+            "conf": conf,
+            "auth": auth,
         }
     return proto_name, roles
 
@@ -454,8 +504,559 @@ def _build_antecedent_for_skeleton(
     return conjuncts, strand_vars, bound_skel_vars, primary_param_to_term
 
 
-def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]:
+def _sanitize_goal_symbol(sym: str) -> str:
+    """Lightweight CPSA identifier normalizer aligned with `term_normalizer.sanitize_cpsa_symbol`."""
+    if not sym:
+        return ""
+    s = re.sub(r"[\.\s]+", "-", str(sym).strip())
+    s = re.sub(r"[^a-zA-Z0-9+\-*/<=>!?$:%_&~^]", "", s).strip("-")
+    if not s:
+        return ""
+    if s[0].isdigit() or re.match(r"^[+-]\d", s) or s in ("+", "-"):
+        s = f"p_{s}"
+    return s
+
+
+def _term_to_cpsa_sexpr(term: Any, valid_vars: Optional[Set[str]] = None) -> str:
+    """Converts an IR term (atom string or nested prefix list) to a CPSA S-expression string."""
+    if isinstance(term, str):
+        stripped = term.strip()
+        if not stripped:
+            return ""
+        if stripped.startswith("(") and stripped.endswith(")"):
+            return stripped
+        if stripped.startswith('"') and stripped.endswith('"'):
+            return stripped
+        clean = _sanitize_goal_symbol(stripped)
+        if valid_vars is not None and clean not in valid_vars and stripped in valid_vars:
+            return stripped
+        return clean or stripped
+    if isinstance(term, int) and not isinstance(term, bool):
+        return f'"{term}"'
+    if isinstance(term, (list, tuple)) and term:
+        head = str(term[0]).strip()
+        args = [_term_to_cpsa_sexpr(sub, valid_vars=valid_vars) for sub in term[1:]]
+        args = [a for a in args if a]
+        if not args:
+            return f"({head})"
+        return f"({head} {' '.join(args)})"
+    return str(term).strip()
+
+
+def _resolve_role_name(raw_name: Optional[str], roles: Dict[str, Dict[str, Any]]) -> Optional[str]:
+    if not raw_name:
+        return None
+    if raw_name in roles:
+        return raw_name
+    clean = _sanitize_goal_symbol(raw_name)
+    if clean in roles:
+        return clean
+    low = clean.lower()
+    for r in roles:
+        if r.lower() == low:
+            return r
+    return None
+
+
+def _normalize_spec_goal(goal_obj: Any) -> Optional[Dict[str, Any]]:
+    """Normalizes a `CPSASpecSecurityGoal` Pydantic object or dict into a plain dict."""
+    if goal_obj is None:
+        return None
+    if hasattr(goal_obj, "model_dump"):
+        data = goal_obj.model_dump()
+    elif isinstance(goal_obj, dict):
+        data = dict(goal_obj)
+    else:
+        return None
+    goal_name = str(data.get("goal_name") or "").strip()
+    pov_role = str(data.get("pov_role") or "").strip()
+    if not goal_name or not pov_role:
+        return None
+    kind = str(data.get("goal_kind") or "authentication").strip().lower()
+    if kind not in {
+        "authentication",
+        "secrecy",
+        "agreement",
+        "freshness",
+        "replay_resistance",
+        "channel_binding",
+        "custom",
+    }:
+        kind = "custom"
+    return {
+        "goal_name": goal_name,
+        "goal_kind": kind,
+        "pov_role": pov_role,
+        "peer_role": str(data.get("peer_role")).strip() if data.get("peer_role") else None,
+        "target_terms": list(data.get("target_terms") or []),
+        "rfc_section_quote": str(data.get("rfc_section_quote") or "").strip(),
+        "raw_defgoal_sexpr": str(data.get("raw_defgoal_sexpr")).strip() if data.get("raw_defgoal_sexpr") else None,
+    }
+
+
+def _validate_raw_defgoal_sexpr(
+    raw_sexpr: str,
+    proto_name: str,
+    roles: Dict[str, Dict[str, Any]],
+) -> Tuple[bool, str]:
+    """Statically validates an explicit MITRE CPSA 4.4.9 `(defgoal ...)` S-expression."""
+    s = (raw_sexpr or "").strip()
+    if not s:
+        return False, "empty raw_defgoal_sexpr"
+    blocks = _split_top_level_sexprs(s)
+    if len(blocks) != 1 or blocks[0].strip() != s:
+        return False, "raw_defgoal_sexpr must be a single balanced top-level S-expression"
+    parts = _unwrap_sexpr(s)
+    if len(parts) < 3 or parts[0] != "defgoal":
+        return False, "raw_defgoal_sexpr must start with (defgoal <proto> <formula>)"
+    if parts[1] != proto_name:
+        return False, f"raw_defgoal_sexpr references protocol '{parts[1]}' instead of '{proto_name}'"
+    formula_parts = _unwrap_sexpr(parts[2])
+    if len(formula_parts) < 3 or formula_parts[0] != "forall":
+        return False, "defgoal body must be a (forall (...) (implies ...)) formula"
+    implies_parts = _unwrap_sexpr(formula_parts[2])
+    if len(implies_parts) < 3 or implies_parts[0] != "implies":
+        return False, "defgoal forall body must be an (implies <antec> <concl>) formula"
+    # Verify every `(p "<role>" ...)` predicate references either "" (listener) or a declared role
+    for m in re.finditer(r'\(\s*p\s+"([^"]*)"', s):
+        referenced_role = m.group(1)
+        if referenced_role and referenced_role not in roles:
+            return False, f"raw_defgoal_sexpr references unknown role '{referenced_role}'"
+    return True, ""
+
+
+def _build_role_fallback_context(
+    pov_role: str,
+    roles: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Builds a minimal single-strand antecedent context directly from a parsed `(defrole ...)`."""
+    role_info = roles.get(pov_role)
+    if not role_info or role_info["trace_len"] <= 0:
+        return None
+    var_sorts: Dict[str, str] = dict(role_info["var_sorts"])
+    first_pos: Dict[str, int] = role_info["first_pos"]
+    height = int(role_info["trace_len"])
+    conjuncts: List[str] = [f'(p "{pov_role}" z0 {height})']
+    bound_vars: Set[str] = set()
+    primary_param_to_term: Dict[str, str] = {}
+    for v_name in var_sorts:
+        if v_name in first_pos and first_pos[v_name] < height:
+            conjuncts.append(f'(p "{pov_role}" "{v_name}" z0 {v_name})')
+            bound_vars.add(v_name)
+            primary_param_to_term[v_name] = v_name
+    for t in role_info.get("non_orig", []):
+        if _extract_atoms_in_sexpr(t).issubset(bound_vars):
+            conjuncts.append(f"(non {t})")
+    for t in role_info.get("pen_non_orig", []):
+        if _extract_atoms_in_sexpr(t).issubset(bound_vars):
+            conjuncts.append(f"(pnon {t})")
+    for t in role_info.get("conf", []):
+        if _extract_atoms_in_sexpr(t).issubset(bound_vars):
+            conjuncts.append(f"(conf {t})")
+    for t in role_info.get("auth", []):
+        if _extract_atoms_in_sexpr(t).issubset(bound_vars):
+            conjuncts.append(f"(auth {t})")
+    return {
+        "pov_role": pov_role,
+        "height": height,
+        "var_sorts": var_sorts,
+        "conjuncts": conjuncts,
+        "strand_vars": ["z0"],
+        "bound_vars": bound_vars,
+        "primary_param_to_term": primary_param_to_term,
+        "assumptions": [c for c in conjuncts if not c.startswith("(p ")],
+    }
+
+
+def _synthesize_spec_security_goal_entries(
+    spec_goal_raw: Any,
+    proto_name: str,
+    roles: Dict[str, Dict[str, Any]],
+    pov_context_by_role: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Synthesizes zero or more MITRE `(defgoal ...)` specs from a single `CPSASpecSecurityGoal`."""
+    g = _normalize_spec_goal(spec_goal_raw)
+    if g is None:
+        logger.warning("Skipping malformed spec_security_goal entry: %r", spec_goal_raw)
+        return []
+
+    goal_name = g["goal_name"]
+    kind = g["goal_kind"]
+    quote = g["rfc_section_quote"]
+    pov_role = _resolve_role_name(g["pov_role"], roles)
+
+    # 1. If an explicit `raw_defgoal_sexpr` was provided and passes validation, use it directly
+    if g["raw_defgoal_sexpr"]:
+        is_valid, reason = _validate_raw_defgoal_sexpr(g["raw_defgoal_sexpr"], proto_name, roles)
+        if is_valid:
+            logger.debug(
+                "Accepted explicit raw_defgoal_sexpr for spec goal '%s' (kind=%s, pov=%s)",
+                goal_name,
+                kind,
+                pov_role or g["pov_role"],
+            )
+            return [
+                {
+                    "goal_name": goal_name,
+                    "goal_kind": kind,
+                    "pov_role": pov_role or g["pov_role"],
+                    "target_description": f"[Spec: {goal_name}] {quote or kind}",
+                    "goal_sexpr": g["raw_defgoal_sexpr"],
+                    "source": "spec_extracted",
+                    "rfc_section_quote": quote,
+                    "is_raw_defgoal": True,
+                }
+            ]
+        logger.warning(
+            "Spec goal '%s' had invalid raw_defgoal_sexpr (%s); falling back to deterministic synthesis.",
+            goal_name,
+            reason,
+        )
+
+    if pov_role is None:
+        logger.warning(
+            "Skipping spec goal '%s': pov_role '%s' not found in protocol '%s' roles %s.",
+            goal_name,
+            g["pov_role"],
+            proto_name,
+            sorted(roles.keys()),
+        )
+        return []
+
+    base_ctx = pov_context_by_role.get(pov_role) or _build_role_fallback_context(pov_role, roles)
+    if base_ctx is None:
+        logger.warning("Skipping spec goal '%s': could not construct antecedent for role '%s'.", goal_name, pov_role)
+        return []
+
+    role_info = roles[pov_role]
+    var_sorts: Dict[str, str] = dict(base_ctx["var_sorts"])
+    conjuncts: List[str] = list(base_ctx["conjuncts"])
+    strand_vars: List[str] = list(base_ctx["strand_vars"])
+    bound_vars: Set[str] = set(base_ctx["bound_vars"])
+    primary_param_to_term: Dict[str, str] = dict(base_ctx["primary_param_to_term"])
+    pov_height = int(base_ctx["height"])
+
+    def _ensure_role_param_bound(param_name: str) -> Optional[str]:
+        """Ensures `param_name` on `pov_role` is bound in the antecedent and returns its skeleton variable name."""
+        clean_p = _sanitize_goal_symbol(param_name)
+        if clean_p in primary_param_to_term:
+            return primary_param_to_term[clean_p]
+        if clean_p in role_info["var_sorts"] and clean_p in role_info["first_pos"]:
+            if role_info["first_pos"][clean_p] < pov_height:
+                var_sorts.setdefault(clean_p, role_info["var_sorts"][clean_p])
+                conjuncts.append(f'(p "{pov_role}" "{clean_p}" z0 {clean_p})')
+                bound_vars.add(clean_p)
+                primary_param_to_term[clean_p] = clean_p
+                return clean_p
+        return None
+
+    # Resolve candidate peer role(s)
+    resolved_peer = _resolve_role_name(g["peer_role"], roles)
+    if resolved_peer and resolved_peer != pov_role:
+        candidate_peers = [resolved_peer]
+    else:
+        candidate_peers = [r for r in roles if r != pov_role and roles[r]["trace_len"] >= 1]
+
+    # Case 1: Secrecy goal -> listener `(p "" z_l 1) (p "" "x" z_l <term>)` implies `(false)`
+    if kind == "secrecy":
+        synthesized: List[Dict[str, Any]] = []
+        valid_var_names = set(var_sorts.keys()) | set(role_info["var_sorts"].keys())
+        for raw_t in g["target_terms"]:
+            sexpr_t = _term_to_cpsa_sexpr(raw_t, valid_vars=valid_var_names)
+            if not sexpr_t:
+                continue
+            atoms = _extract_atoms_in_sexpr(sexpr_t)
+            # Local copies so multiple target terms don't interfere
+            loc_conj = list(conjuncts)
+            loc_bound = set(bound_vars)
+            loc_sorts = dict(var_sorts)
+            missing = False
+            for a in atoms:
+                if a in loc_bound:
+                    continue
+                if a in role_info["var_sorts"] and a in role_info["first_pos"] and role_info["first_pos"][a] < pov_height:
+                    loc_sorts.setdefault(a, role_info["var_sorts"][a])
+                    loc_conj.append(f'(p "{pov_role}" "{a}" z0 {a})')
+                    loc_bound.add(a)
+                else:
+                    missing = True
+                    break
+            if missing or not atoms:
+                logger.warning(
+                    "Spec secrecy goal '%s': target term '%s' has unbound/unknown variable(s) for role '%s'; skipping.",
+                    goal_name,
+                    sexpr_t,
+                    pov_role,
+                )
+                continue
+            z_l = f"z{len(strand_vars)}"
+            loc_strands = list(strand_vars) + [z_l]
+            loc_conj.append(f'(p "" {z_l} 1)')
+            loc_conj.append(f'(p "" "x" {z_l} {sexpr_t})')
+            forall_str = _format_forall_decls(loc_bound, loc_sorts, loc_strands)
+            antec_expr = loc_conj[0] if len(loc_conj) == 1 else f"(and {' '.join(loc_conj)})"
+            goal_sexpr = (
+                f"(defgoal {proto_name}\n"
+                f"  (forall {forall_str}\n"
+                f"    (implies\n"
+                f"      {antec_expr}\n"
+                f"      (false))))"
+            )
+            synthesized.append(
+                {
+                    "goal_name": goal_name,
+                    "goal_kind": "secrecy",
+                    "pov_role": pov_role,
+                    "target_description": f"[Spec: {goal_name}] Secrecy of {sexpr_t} from POV '{pov_role}'",
+                    "goal_sexpr": goal_sexpr,
+                    "listener_terms": [sexpr_t],
+                    "source": "spec_extracted",
+                    "rfc_section_quote": quote,
+                }
+            )
+        return synthesized
+
+    # Case 2: Replay resistance -> injective agreement `(= z0 z_dup)` over shared target_terms
+    if kind == "replay_resistance":
+        target_params: List[str] = []
+        for raw_t in g["target_terms"]:
+            if isinstance(raw_t, str):
+                clean_p = _sanitize_goal_symbol(raw_t)
+                if _ensure_role_param_bound(clean_p) is not None and clean_p not in target_params:
+                    target_params.append(clean_p)
+        if not target_params:
+            # Fall back to non-chan basic params bound on POV role (e.g., nonces/tokens/keys)
+            for p_name, p_sort in role_info["var_sorts"].items():
+                if p_sort in ("text", "data", "skey", "rndx") and _ensure_role_param_bound(p_name) is not None:
+                    target_params.append(p_name)
+                    break
+        if not target_params:
+            logger.warning(
+                "Spec replay_resistance goal '%s': no bindable target parameter on role '%s'; skipping.",
+                goal_name,
+                pov_role,
+            )
+            return []
+
+        z_dup = f"z{len(strand_vars)}"
+        dup_conjuncts = list(conjuncts)
+        dup_conjuncts.append(f'(p "{pov_role}" {z_dup} {pov_height})')
+        for p_name in target_params:
+            skel_var = primary_param_to_term[p_name]
+            dup_conjuncts.append(f'(p "{pov_role}" "{p_name}" {z_dup} {skel_var})')
+        dup_strands = list(strand_vars) + [z_dup]
+        forall_str = _format_forall_decls(bound_vars, var_sorts, dup_strands)
+        antec_expr = f"(and {' '.join(dup_conjuncts)})"
+        goal_sexpr = (
+            f"(defgoal {proto_name}\n"
+            f"  (forall {forall_str}\n"
+            f"    (implies\n"
+            f"      {antec_expr}\n"
+            f"      (= z0 {z_dup}))))"
+        )
+        return [
+            {
+                "goal_name": goal_name,
+                "goal_kind": "replay_resistance",
+                "pov_role": pov_role,
+                "target_description": (
+                    f"[Spec: {goal_name}] Replay resistance (injectivity) for POV '{pov_role}' "
+                    f"on ({', '.join(target_params)})"
+                ),
+                "goal_sexpr": goal_sexpr,
+                "source": "spec_extracted",
+                "rfc_section_quote": quote,
+            }
+        ]
+
+    # Case 3: Freshness -> causal precedence `(prec ...)` between POV and peer when directional, else injectivity
+    if kind == "freshness":
+        peer_z = f"z{len(strand_vars)}"
+        fresh_disjuncts: List[str] = []
+        matched_fresh_terms: List[str] = []
+        requested_names = [
+            _sanitize_goal_symbol(t) for t in g["target_terms"] if isinstance(t, str) and _sanitize_goal_symbol(t)
+        ]
+        for other_r in candidate_peers:
+            other_info = roles[other_r]
+            other_sorts = other_info["var_sorts"]
+            other_first_pos = other_info["first_pos"]
+            other_first_dir = other_info.get("first_dir", {})
+            pov_first_pos = role_info["first_pos"]
+            pov_first_dir = role_info.get("first_dir", {})
+
+            search_params = requested_names or [
+                p for p, s in role_info["var_sorts"].items() if s in ("text", "data", "skey", "rndx", "expt")
+            ]
+            for p_name in search_params:
+                if (
+                    p_name in other_sorts
+                    and p_name in other_first_pos
+                    and p_name in pov_first_pos
+                    and role_info["var_sorts"].get(p_name) == other_sorts.get(p_name)
+                ):
+                    skel_v = _ensure_role_param_bound(p_name)
+                    if skel_v is None:
+                        continue
+                    pov_idx = pov_first_pos[p_name]
+                    peer_idx = other_first_pos[p_name]
+                    pov_d = pov_first_dir.get(p_name, "")
+                    peer_d = other_first_dir.get(p_name, "")
+                    min_h = max(1, peer_idx + 1)
+                    if min_h > other_info["trace_len"]:
+                        continue
+                    if pov_d == "send" and peer_d == "recv":
+                        prec_clause = f"(prec z0 {pov_idx} {peer_z} {peer_idx})"
+                    elif peer_d == "send" and pov_d == "recv":
+                        prec_clause = f"(prec {peer_z} {peer_idx} z0 {pov_idx})"
+                    else:
+                        continue
+                    fresh_disjuncts.append(
+                        f'(exists (({peer_z} strd)) (and (p "{other_r}" {peer_z} {min_h}) '
+                        f'(p "{other_r}" "{p_name}" {peer_z} {skel_v}) {prec_clause}))'
+                    )
+                    if p_name not in matched_fresh_terms:
+                        matched_fresh_terms.append(p_name)
+                    break
+
+        if fresh_disjuncts:
+            concl = fresh_disjuncts[0] if len(fresh_disjuncts) == 1 else f"(or {' '.join(fresh_disjuncts)})"
+            forall_str = _format_forall_decls(bound_vars, var_sorts, strand_vars)
+            antec_expr = conjuncts[0] if len(conjuncts) == 1 else f"(and {' '.join(conjuncts)})"
+            goal_sexpr = (
+                f"(defgoal {proto_name}\n"
+                f"  (forall {forall_str}\n"
+                f"    (implies\n"
+                f"      {antec_expr}\n"
+                f"      {concl})))"
+            )
+            return [
+                {
+                    "goal_name": goal_name,
+                    "goal_kind": "freshness",
+                    "pov_role": pov_role,
+                    "target_description": (
+                        f"[Spec: {goal_name}] Freshness / causal precedence for POV '{pov_role}' "
+                        f"on ({', '.join(matched_fresh_terms)})"
+                    ),
+                    "goal_sexpr": goal_sexpr,
+                    "source": "spec_extracted",
+                    "rfc_section_quote": quote,
+                }
+            ]
+
+    # Case 4: Agreement / Channel Binding (or Custom with target_terms)
+    if kind in ("agreement", "channel_binding", "custom") and candidate_peers:
+        peer_z = f"z{len(strand_vars)}"
+        requested_params = [
+            _sanitize_goal_symbol(t) for t in g["target_terms"] if isinstance(t, str) and _sanitize_goal_symbol(t)
+        ]
+        agree_disjuncts: List[str] = []
+        agreed_names: Set[str] = set()
+        for other_r in candidate_peers:
+            other_info = roles[other_r]
+            other_sorts = other_info["var_sorts"]
+            other_first_pos = other_info["first_pos"]
+
+            candidate_params = list(requested_params)
+            if kind == "channel_binding":
+                for ch_p, ch_s in role_info["var_sorts"].items():
+                    if ch_s == "chan" and ch_p not in candidate_params:
+                        candidate_params.append(ch_p)
+            if not candidate_params:
+                candidate_params = [
+                    p
+                    for p, s in role_info["var_sorts"].items()
+                    if s in ("name", "akey", "skey", "text", "data", "chan")
+                ]
+
+            shared_bindings: List[Tuple[str, str, int]] = []
+            for p_name in candidate_params:
+                if (
+                    p_name in other_sorts
+                    and p_name in other_first_pos
+                    and role_info["var_sorts"].get(p_name) == other_sorts.get(p_name)
+                ):
+                    skel_v = _ensure_role_param_bound(p_name)
+                    if skel_v is not None and var_sorts.get(skel_v) == other_sorts.get(p_name):
+                        shared_bindings.append((p_name, skel_v, other_first_pos[p_name]))
+            if shared_bindings:
+                min_h = max(1, max(pos + 1 for _, _, pos in shared_bindings))
+                if min_h <= other_info["trace_len"]:
+                    preds = [f'(p "{other_r}" {peer_z} {min_h})']
+                    for p_name, skel_v, _ in shared_bindings:
+                        preds.append(f'(p "{other_r}" "{p_name}" {peer_z} {skel_v})')
+                        agreed_names.add(p_name)
+                    agree_disjuncts.append(f"(exists (({peer_z} strd)) (and {' '.join(preds)}))")
+
+        if agree_disjuncts:
+            concl = agree_disjuncts[0] if len(agree_disjuncts) == 1 else f"(or {' '.join(agree_disjuncts)})"
+            forall_str = _format_forall_decls(bound_vars, var_sorts, strand_vars)
+            antec_expr = conjuncts[0] if len(conjuncts) == 1 else f"(and {' '.join(conjuncts)})"
+            goal_sexpr = (
+                f"(defgoal {proto_name}\n"
+                f"  (forall {forall_str}\n"
+                f"    (implies\n"
+                f"      {antec_expr}\n"
+                f"      {concl})))"
+            )
+            return [
+                {
+                    "goal_name": goal_name,
+                    "goal_kind": kind,
+                    "pov_role": pov_role,
+                    "target_description": (
+                        f"[Spec: {goal_name}] {kind.replace('_', ' ').title()} for POV '{pov_role}' "
+                        f"on ({', '.join(sorted(agreed_names))})"
+                    ),
+                    "goal_sexpr": goal_sexpr,
+                    "source": "spec_extracted",
+                    "rfc_section_quote": quote,
+                }
+            ]
+
+    # Case 5: Authentication (or fallback for custom/freshness when peer exists)
+    if candidate_peers:
+        peer_z = f"z{len(strand_vars)}"
+        auth_disjuncts = [f'(exists (({peer_z} strd)) (p "{other_r}" {peer_z} 1))' for other_r in candidate_peers]
+        concl = auth_disjuncts[0] if len(auth_disjuncts) == 1 else f"(or {' '.join(auth_disjuncts)})"
+        forall_str = _format_forall_decls(bound_vars, var_sorts, strand_vars)
+        antec_expr = conjuncts[0] if len(conjuncts) == 1 else f"(and {' '.join(conjuncts)})"
+        goal_sexpr = (
+            f"(defgoal {proto_name}\n"
+            f"  (forall {forall_str}\n"
+            f"    (implies\n"
+            f"      {antec_expr}\n"
+            f"      {concl})))"
+        )
+        return [
+            {
+                "goal_name": goal_name,
+                "goal_kind": kind if kind in ("authentication", "custom", "freshness", "channel_binding", "agreement") else "authentication",
+                "pov_role": pov_role,
+                "target_description": (
+                    f"[Spec: {goal_name}] Peer authentication for POV '{pov_role}' "
+                    f"(requires honest {'/'.join(candidate_peers)} strand)"
+                ),
+                "goal_sexpr": goal_sexpr,
+                "source": "spec_extracted",
+                "rfc_section_quote": quote,
+            }
+        ]
+
+    logger.warning("Skipping spec goal '%s': no peer role or target terms resolvable.", goal_name)
+    return []
+
+
+def generate_mitre_goals_scm(
+    scm_path: Path,
+    spec_security_goals: Optional[List[Any]] = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
     """Deterministically synthesizes `<stem>_goals.scm` from a verified `.scm` file.
+
+    Preserves top-level `(defmacro ...)` blocks before `(defprotocol ...)` and appends
+    both auto-synthesized POV/secrecy goals and optional `spec_security_goals` extracted
+    from RFC Security Considerations.
 
     Returns `(goals_scm_text, goal_specs)` where `goal_specs` aligns 1-to-1 with the
     ordered `(defgoal ...)` forms emitted into `goals_scm_text`.
@@ -464,6 +1065,7 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
     top_blocks = _split_top_level_sexprs(raw_scm)
 
     herald_block: Optional[str] = None
+    macro_blocks: List[str] = []
     defproto_block: Optional[str] = None
     skel_blocks: List[str] = []
 
@@ -473,6 +1075,8 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
             continue
         if head[0] == "herald" and herald_block is None:
             herald_block = blk
+        elif head[0] == "defmacro":
+            macro_blocks.append(blk)
         elif head[0] == "defprotocol" and defproto_block is None:
             defproto_block = blk
         elif head[0] == "defskeleton":
@@ -485,8 +1089,18 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
     if not proto_name or not roles:
         return "", []
 
+    logger.debug(
+        "Synthesizing MITRE defgoals for '%s': macros=%d, roles=%d, skeletons=%d, spec_goals=%d",
+        proto_name,
+        len(macro_blocks),
+        len(roles),
+        len(skel_blocks),
+        len(spec_security_goals or []),
+    )
+
     goal_specs: List[Dict[str, Any]] = []
     goal_forms: List[str] = []
+    pov_context_by_role: Dict[str, Dict[str, Any]] = {}
 
     for skel_blk in skel_blocks:
         skel = _parse_defskeleton(skel_blk, roles)
@@ -514,14 +1128,29 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
             )
             goal_specs.append({
                 "goal_index": len(goal_specs),
+                "goal_name": f"auto_secrecy_{pov_role}",
                 "goal_kind": "secrecy",
                 "pov_role": pov_role,
                 "target_description": f"Secrecy of {sec_terms} from POV '{pov_role}'",
                 "goal_sexpr": goal_sexpr,
                 "listener_terms": list(skel["listeners"]),
+                "source": "auto_synthesized",
+                "rfc_section_quote": "",
             })
             goal_forms.append(goal_sexpr)
             continue
+
+        # Record base participant POV context for spec-driven defgoal synthesis
+        if len(skel["strands"]) == 1 and pov_role not in pov_context_by_role:
+            pov_context_by_role[pov_role] = {
+                "pov_role": pov_role,
+                "height": int(skel["strands"][0]["height"]),
+                "var_sorts": dict(skel["var_sorts"]),
+                "conjuncts": list(antec_conjuncts),
+                "strand_vars": list(strand_vars),
+                "bound_vars": set(bound_vars),
+                "primary_param_to_term": dict(primary_param_to_term),
+            }
 
         # Case B: Single-strand participant POV skeleton -> Peer Authentication + Principal/Key Agreement
         if len(skel["strands"]) != 1:
@@ -546,10 +1175,13 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
         )
         goal_specs.append({
             "goal_index": len(goal_specs),
+            "goal_name": f"auto_auth_{pov_role}",
             "goal_kind": "authentication",
             "pov_role": pov_role,
             "target_description": f"Peer authentication for POV '{pov_role}' (requires honest {'/'.join(other_roles)} strand)",
             "goal_sexpr": auth_sexpr,
+            "source": "auto_synthesized",
+            "rfc_section_quote": "",
         })
         goal_forms.append(auth_sexpr)
 
@@ -593,12 +1225,34 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
             params_desc = ", ".join(sorted(agreed_param_names))
             goal_specs.append({
                 "goal_index": len(goal_specs),
+                "goal_name": f"auto_agreement_{pov_role}",
                 "goal_kind": "principal_agreement",
                 "pov_role": pov_role,
                 "target_description": f"Principal/key agreement for POV '{pov_role}' on ({params_desc})",
                 "goal_sexpr": agree_sexpr,
+                "source": "auto_synthesized",
+                "rfc_section_quote": "",
             })
             goal_forms.append(agree_sexpr)
+
+    # Append spec-extracted security goals from RFC Security Considerations
+    if spec_security_goals:
+        seen_spec_sexprs: Set[str] = set()
+        for raw_spec_goal in spec_security_goals:
+            entries = _synthesize_spec_security_goal_entries(
+                raw_spec_goal,
+                proto_name=proto_name,
+                roles=roles,
+                pov_context_by_role=pov_context_by_role,
+            )
+            for entry in entries:
+                norm_key = re.sub(r"\s+", " ", entry["goal_sexpr"]).strip()
+                if norm_key in seen_spec_sexprs:
+                    continue
+                seen_spec_sexprs.add(norm_key)
+                entry["goal_index"] = len(goal_specs)
+                goal_specs.append(entry)
+                goal_forms.append(entry["goal_sexpr"])
 
     if not goal_forms:
         return "", []
@@ -606,9 +1260,22 @@ def generate_mitre_goals_scm(scm_path: Path) -> Tuple[str, List[Dict[str, Any]]]
     parts: List[str] = []
     if herald_block:
         parts.append(herald_block)
+    if macro_blocks:
+        parts.extend(macro_blocks)
     parts.append(defproto_block)
     parts.extend(goal_forms)
+    logger.info(
+        "Generated %d MITRE defgoal(s) for '%s' (auto=%d, spec_extracted=%d, macros_preserved=%d)",
+        len(goal_specs),
+        proto_name,
+        sum(1 for g in goal_specs if g.get("source") == "auto_synthesized"),
+        sum(1 for g in goal_specs if g.get("source") == "spec_extracted"),
+        len(macro_blocks),
+    )
     return "\n\n".join(parts) + "\n", goal_specs
+
+
+synthesize_mitre_goals = generate_mitre_goals_scm
 
 
 def parse_goalsat_output(goalsat_stdout: str) -> List[Tuple[int, List[int]]]:
@@ -708,16 +1375,20 @@ def execute_mitre_goal_verification(
     output_dir: Optional[Path] = None,
     shapes_analysis: Optional[Dict[str, Any]] = None,
     timeout_seconds: Optional[int] = None,
+    spec_security_goals: Optional[List[Any]] = None,
 ) -> MITREGoalVerificationReport:
-    """Generates `<stem>_goals.scm` and verifies every synthesized `defgoal` using MITRE's
-    `cpsa4` and `cpsa4goalsat` binaries with strict non-vacuity enforcement on secrecy goals.
+    """Generates `<stem>_goals.scm` and verifies every synthesized & spec-extracted `defgoal`
+    using MITRE's `cpsa4` and `cpsa4goalsat` binaries with strict non-vacuity enforcement on secrecy goals.
     """
     scm_path = Path(scm_path).resolve()
     target_dir = (Path(output_dir) if output_dir is not None else scm_path.parent).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     stem = scm_path.stem
 
-    goals_scm_text, goal_specs = generate_mitre_goals_scm(scm_path)
+    goals_scm_text, goal_specs = generate_mitre_goals_scm(
+        scm_path,
+        spec_security_goals=spec_security_goals,
+    )
     if not goals_scm_text or not goal_specs:
         return MITREGoalVerificationReport(
             executed=False,
@@ -751,6 +1422,34 @@ def execute_mitre_goal_verification(
             env=env,
             timeout_seconds=budget,
         )
+        # Resilient fallback: if an explicit LLM-authored `raw_defgoal_sexpr` caused a cpsa4 parse/sort error,
+        # retry cleanly without raw_defgoal_sexpr forms so valid auto & synthesized spec goals still verify!
+        if rc_cpsa != 0 and any(g.get("is_raw_defgoal") for g in goal_specs):
+            raw_err = (err_cpsa or out_cpsa).strip()
+            logger.warning(
+                "MITRE defgoal cpsa4 failed for '%s' with explicit raw_defgoal_sexpr (%s); retrying with deterministic goals only.",
+                stem,
+                raw_err,
+            )
+            sanitized_spec_goals: List[Dict[str, Any]] = []
+            for sg in spec_security_goals or []:
+                norm_sg = _normalize_spec_goal(sg)
+                if norm_sg is not None:
+                    norm_sg["raw_defgoal_sexpr"] = None
+                    sanitized_spec_goals.append(norm_sg)
+            goals_scm_text, goal_specs = generate_mitre_goals_scm(
+                scm_path,
+                spec_security_goals=sanitized_spec_goals,
+            )
+            if goals_scm_text and goal_specs:
+                goals_scm_path.write_text(goals_scm_text, encoding="utf-8")
+                rc_cpsa, out_cpsa, err_cpsa = _run_subprocess_with_hard_timeout(
+                    [str(cpsa4_bin), "+RTS", "-M512m", "-N", "-RTS", str(goals_scm_path)],
+                    cwd=target_dir,
+                    env=env,
+                    timeout_seconds=budget,
+                )
+
         if rc_cpsa != 0:
             err_msg = (err_cpsa or out_cpsa).strip()
             logger.warning("MITRE defgoal cpsa4 execution failed for '%s': %s", stem, err_msg)
@@ -823,6 +1522,9 @@ def execute_mitre_goal_verification(
 
         kind = gspec["goal_kind"]
         pov_role = gspec["pov_role"]
+        source = gspec.get("source", "auto_synthesized")
+        rfc_quote = gspec.get("rfc_section_quote", "")
+        goal_name = gspec.get("goal_name", "")
         vacuous = False
         if kind == "secrecy":
             if raw_sat:
@@ -850,9 +1552,12 @@ def execute_mitre_goal_verification(
             MITREGoalOutcome(
                 goal_index=idx,
                 goal_kind=kind,
+                goal_name=goal_name,
                 pov_role=pov_role,
                 target_description=gspec["target_description"],
                 goal_sexpr=gspec["goal_sexpr"],
+                source=source,
+                rfc_section_quote=rfc_quote,
                 root_label=root_lbl,
                 satisfied=satisfied,
                 raw_goalsat_satisfied=raw_sat,
@@ -865,6 +1570,7 @@ def execute_mitre_goal_verification(
     sat_cnt = sum(1 for o in outcomes if o.satisfied)
     ce_cnt = sum(1 for o in outcomes if o.counterexample_labels)
     vac_cnt = sum(1 for o in outcomes if o.vacuous)
+    spec_cnt = sum(1 for o in outcomes if o.source == "spec_extracted")
 
     if vac_cnt > 0:
         overall = "VACUOUS_SECRECY_DETECTED"
@@ -876,10 +1582,11 @@ def execute_mitre_goal_verification(
         overall = "NO_GOALS_GENERATED"
 
     logger.info(
-        "MITRE defgoal + cpsa4goalsat for '%s': %d/%d satisfied, %d counterexamples, %d vacuous (%s)",
+        "MITRE defgoal + cpsa4goalsat for '%s': %d/%d satisfied (%d spec-extracted), %d counterexamples, %d vacuous (%s)",
         stem,
         sat_cnt,
         len(outcomes),
+        spec_cnt,
         ce_cnt,
         vac_cnt,
         overall,

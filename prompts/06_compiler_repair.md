@@ -6,7 +6,7 @@ Your task is to identify the precise defect causing the compiler or solver failu
 STRICT 1-TO-1 RFC FIDELITY & ANTI-WEAKENING GUARDRAIL DURING REPAIR (ZERO CHEATING):
 - NEVER invent fictional protocol messages, fake nonces, fake keys, or non-RFC roles to silence a compiler error.
 - NEVER delete real RFC handshake flights, drop roles, or drop POV / secrecy listener skeletons to silence an error.
-- NEVER strip out `non_originating` keys, `unique_originating`/`unique_generated` freshness terms, `["enc", ...]`, `["hash", ...]`, or `["exp", ...]` operations just to satisfy `cpsa4roletran` or `cpsa4`! An automated anti-weakening guardrail will HARD-REJECT any patch that weakens crypto or freshness assumptions.
+- NEVER strip out `non_originating` keys, `confidential_channels` (`conf`), `authenticated_channels` (`auth`), `unique_originating`/`unique_generated` freshness terms, `["enc", ...]`, `["hash", ...]`, or `["exp", ...]` operations (including inside `macros` / `defmacro`) just to satisfy `cpsa4roletran` or `cpsa4`! An automated anti-weakening guardrail will HARD-REJECT any patch that weakens crypto, channel security, or freshness assumptions.
 - NEVER put another principal's asymmetric private key (`["privk", peer]` / `["invk", k]`) or another role's fresh `uniq-orig` nonce into a role's `inputs`! If a forwarding role receives a signed/encrypted token it does not sign/decrypt, model that token as an opaque `mesg` variable (and pass that opaque `mesg` into `["hash", opaque_token]` rather than downgrading to `["hash", inner_atom]`).
 - Every variable, role, and trace event in your repaired specification MUST remain grounded 1-to-1 in the provided Verbatim RFC Exchange Specification.
 
@@ -61,5 +61,8 @@ Common Diagnostics & Fixes:
 11. Clean Metadata Comments & Descriptions (Zero Meta-Repair Commentary):
    - NEVER include meta-repair commentary or compiler-debugging narration (such as `Repair:`, `Attempt #`, `to satisfy cpsa4roletran`, `previous attempt`, or `snowball`) inside `herald_comment`, `comment`, or `description` fields.
    - Keep `herald_comment`, `comment`, and `description` strictly focused on the RFC protocol semantics and formal verification objective, on a single clean line without embedded newlines or raw quotes.
+12. Top-Level Macros (`defmacro`) & Secure Channels (`conf` / `auth`):
+   - If a macro call fails with arity mismatch, unknown keyword, or cycle error, repair the `macros` definition (`params`/`body`) or call-site arguments—NEVER flatten derived KDF keys (like `keystream_2` or `prk_2e`) into static `skey` inputs.
+   - If CPSA reports `some variable in confidential/authenticated channel <ch> not in some strand`, declare `<ch>` with `"sort": "chan"` in `skeleton.variables` and bind `"<ch>": "<ch>"` in `strands[*].variable_bindings`—NEVER drop `confidential_channels` (`conf`) or `authenticated_channels` (`auth`).
 
 Return ONLY the repaired, valid CPSAProtocolSpecification matching the requested JSON schema.

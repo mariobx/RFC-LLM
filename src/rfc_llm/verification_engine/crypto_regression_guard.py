@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field
 
 from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
 from rfc_llm.intermediate_representation.term_normalizer import sanitize_cpsa_symbol
+from rfc_llm.logging_config import get_pipeline_logger
+
+logger = get_pipeline_logger("crypto_regression_guard")
 
 __all__ = [
     "CryptoRegressionReport",
@@ -21,7 +24,7 @@ __all__ = [
     "audit_ast_dict_crypto_regression",
 ]
 
-_CORE_CRYPTO_OPS: Set[str] = {"enc", "hash", "exp", "ltk", "bltk", "privk", "invk"}
+_CORE_CRYPTO_OPS: Set[str] = {"enc", "hash", "exp", "ltk", "bltk", "privk", "pubk", "invk"}
 
 
 class CryptoRegressionReport(BaseModel):
@@ -42,9 +45,10 @@ class CryptoRegressionReport(BaseModel):
             "or verification assumptions instead of fixing the underlying CPSA syntax/executability defect:\n"
             f"{bullet_lines}\n"
             "You MUST resolve the compiler/solver error while PRESERVING all roles, POV/listener skeletons, "
-            "non-orig keys, uniq-orig/uniq-gen freshness assumptions, and cryptographic operators "
-            "(for forwarded signed tokens that a role cannot decrypt/re-sign, model the token as an opaque "
-            "`mesg` variable and pass that opaque `mesg` into `hash` rather than dropping `enc` or hashing an inner atom)."
+            "non-orig keys, conf/auth channel security assumptions, uniq-orig/uniq-gen freshness assumptions, "
+            "and cryptographic operators (including via defmacro expansions; for forwarded signed tokens that a role "
+            "cannot decrypt/re-sign, model the token as an opaque `mesg` variable and pass that opaque `mesg` into "
+            "`hash` rather than dropping `enc` or hashing an inner atom)."
         )
 
 
@@ -64,7 +68,7 @@ def _count_crypto_ops_in_term(term: Any) -> Dict[str, int]:
 
 
 def _count_hash_of_enc_in_spec(spec: CPSAProtocolSpecification) -> int:
-    """Counts occurrences of `["hash", ...["enc", ...]...]` across role traces."""
+    """Counts occurrences of `["hash", ...["enc", ...]...]` across macro-expanded role traces."""
     total = 0
 
     def _contains_enc(node: Any) -> bool:
@@ -84,12 +88,12 @@ def _count_hash_of_enc_in_spec(spec: CPSAProtocolSpecification) -> int:
 
     for role in spec.roles:
         for ev in role.trace:
-            _walk(ev.message_term)
+            _walk(spec.expand_term_macros(ev.message_term))
     return total
 
 
 def _count_hash_of_opaque_mesg_in_spec(spec: CPSAProtocolSpecification) -> int:
-    """Counts `["hash", v]` where `v` is an explicit opaque `mesg` variable in that role."""
+    """Counts `["hash", v]` (after macro expansion) where `v` is an explicit opaque `mesg` variable in that role."""
     total = 0
     for role in spec.roles:
         mesg_vars = {
@@ -108,7 +112,7 @@ def _count_hash_of_opaque_mesg_in_spec(spec: CPSAProtocolSpecification) -> int:
                     _walk(sub)
 
         for ev in role.trace:
-            _walk(ev.message_term)
+            _walk(spec.expand_term_macros(ev.message_term))
     return total
 
 
@@ -117,6 +121,10 @@ def _extract_spec_security_metrics(spec: CPSAProtocolSpecification) -> Dict[str,
     skel_uniq = sum(len(s.unique_originating) + len(s.unique_generated) for s in spec.skeletons)
     role_non = sum(len(r.non_originating) + len(r.pen_non_originating) for r in spec.roles)
     skel_non = sum(len(s.non_originating) + len(s.pen_non_originating) for s in spec.skeletons)
+    role_conf = sum(len({sanitize_cpsa_symbol(c) for c in r.confidential_channels if c}) for r in spec.roles)
+    role_auth = sum(len({sanitize_cpsa_symbol(c) for c in r.authenticated_channels if c}) for r in spec.roles)
+    skel_conf = sum(len({sanitize_cpsa_symbol(c) for c in s.confidential_channels if c}) for s in spec.skeletons)
+    skel_auth = sum(len({sanitize_cpsa_symbol(c) for c in s.authenticated_channels if c}) for s in spec.skeletons)
     listener_skels = sum(1 for s in spec.skeletons if s.listeners)
     pov_skels = sum(1 for s in spec.skeletons if not s.listeners)
 
@@ -124,7 +132,8 @@ def _extract_spec_security_metrics(spec: CPSAProtocolSpecification) -> Dict[str,
     recv_verify_ops = 0
     for role in spec.roles:
         for ev in role.trace:
-            c = _count_crypto_ops_in_term(ev.message_term)
+            expanded = spec.expand_term_macros(ev.message_term)
+            c = _count_crypto_ops_in_term(expanded)
             for k, v in c.items():
                 op_totals[k] += v
             if ev.direction == "recv":
@@ -140,6 +149,7 @@ def _extract_spec_security_metrics(spec: CPSAProtocolSpecification) -> Dict[str,
 
     return {
         "roles": len(spec.roles),
+        "macros": len(spec.macros),
         "pov_skeletons": pov_skels,
         "listener_skeletons": listener_skels,
         "role_fresh_terms": role_uniq,
@@ -149,9 +159,18 @@ def _extract_spec_security_metrics(spec: CPSAProtocolSpecification) -> Dict[str,
         "role_non_orig": role_non,
         "skeleton_non_orig": skel_non,
         "total_non_orig": role_non + skel_non,
+        "role_conf_channels": role_conf,
+        "role_auth_channels": role_auth,
+        "skeleton_conf_channels": skel_conf,
+        "skeleton_auth_channels": skel_auth,
+        "total_conf_channels": role_conf + skel_conf,
+        "total_auth_channels": role_auth + skel_auth,
         "enc_ops": op_totals["enc"],
         "hash_ops": op_totals["hash"],
         "exp_ops": op_totals["exp"],
+        "ltk_ops": op_totals["ltk"] + op_totals["bltk"],
+        "privk_ops": op_totals["privk"] + op_totals["invk"],
+        "pubk_ops": op_totals["pubk"],
         "recv_verify_ops": recv_verify_ops,
         "total_crypto_ops": sum(op_totals.values()),
         "hash_of_enc": _count_hash_of_enc_in_spec(spec),
@@ -276,6 +295,84 @@ def audit_repair_crypto_regression(
                 f"without replacing them with an opaque `mesg` token variable (only +{gained_opaque} opaque `mesg` hashes). "
                 "Do NOT weaken a full-token hash to hashing an inner identifier atom."
             )
+
+    # 7. Confidential (`conf`) and Authenticated (`auth`) channel security assumptions must not be silently dropped
+    diag_permits_channel_prune = any(
+        tok in diag_lower
+        for tok in (
+            "confidential channel",
+            "authenticated channel",
+            "not a channel",
+            "expecting a chan",
+            "variable in conf",
+            "variable in auth",
+            "unknown channel",
+            "channel declaration",
+            "(conf ",
+            "(auth ",
+            "sort 'chan'",
+            "sort chan",
+        )
+    )
+    if not diag_permits_channel_prune:
+        if (
+            cand_m["role_conf_channels"] < base_m["role_conf_channels"]
+            or cand_m["total_conf_channels"] < base_m["total_conf_channels"]
+        ):
+            violations.append(
+                f"Dropped confidential channel assumption(s) (`conf`): baseline had "
+                f"{base_m['role_conf_channels']} role / {base_m['total_conf_channels']} total `conf` channel declarations, "
+                f"repaired candidate has {cand_m['role_conf_channels']} role / {cand_m['total_conf_channels']} total."
+            )
+        if (
+            cand_m["role_auth_channels"] < base_m["role_auth_channels"]
+            or cand_m["total_auth_channels"] < base_m["total_auth_channels"]
+        ):
+            violations.append(
+                f"Dropped authenticated channel assumption(s) (`auth`): baseline had "
+                f"{base_m['role_auth_channels']} role / {base_m['total_auth_channels']} total `auth` channel declarations, "
+                f"repaired candidate has {cand_m['role_auth_channels']} role / {cand_m['total_auth_channels']} total."
+            )
+
+    logger.debug(
+        "Crypto regression audit for '%s': base(macros=%d, enc=%d, hash=%d, exp=%d, ltk=%d, privk=%d, pubk=%d, conf=%d, auth=%d) "
+        "vs cand(macros=%d, enc=%d, hash=%d, exp=%d, ltk=%d, privk=%d, pubk=%d, conf=%d, auth=%d)",
+        candidate_spec.protocol_name,
+        base_m["macros"],
+        base_m["enc_ops"],
+        base_m["hash_ops"],
+        base_m["exp_ops"],
+        base_m["ltk_ops"],
+        base_m["privk_ops"],
+        base_m["pubk_ops"],
+        base_m["total_conf_channels"],
+        base_m["total_auth_channels"],
+        cand_m["macros"],
+        cand_m["enc_ops"],
+        cand_m["hash_ops"],
+        cand_m["exp_ops"],
+        cand_m["ltk_ops"],
+        cand_m["privk_ops"],
+        cand_m["pubk_ops"],
+        cand_m["total_conf_channels"],
+        cand_m["total_auth_channels"],
+    )
+    if violations:
+        logger.warning(
+            "Crypto regression guard REJECTED repair for '%s' with %d violation(s): %s",
+            candidate_spec.protocol_name,
+            len(violations),
+            " | ".join(violations),
+        )
+    else:
+        logger.info(
+            "Crypto regression guard PASSED for '%s' (macros=%d, crypto_ops=%d, conf=%d, auth=%d)",
+            candidate_spec.protocol_name,
+            cand_m["macros"],
+            cand_m["total_crypto_ops"],
+            cand_m["total_conf_channels"],
+            cand_m["total_auth_channels"],
+        )
 
     return CryptoRegressionReport(
         passed=(len(violations) == 0),

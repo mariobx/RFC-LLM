@@ -211,6 +211,31 @@ CPSA_STRUCTURAL_NON_TERM_KEYWORDS: Set[str] = (
     | CPSA_ALGEBRAS
 )
 
+# Reserved identifiers that MUST NOT be used as `defmacro` names
+CPSA_RESERVED_MACRO_NAMES: Set[str] = (
+    CPSA_ALL_OPERATORS
+    | CPSA_STRUCTURAL_NON_TERM_KEYWORDS
+    | {
+        "and",
+        "or",
+        "false",
+        "implies",
+        "forall",
+        "exists",
+        "algebra",
+        "neq",
+        "prec",
+        "leads-to",
+        "non",
+        "pnon",
+        "uniq",
+        "uniq-at",
+        "ugen",
+        "ugen-at",
+        "fact",
+    }
+)
+
 
 # =============================================================================
 # STAGE 6: Operator Arity Constraints (Tables 10.3 & 10.5)
@@ -241,7 +266,8 @@ CPSA_TERM_JSON_SCHEMA: Dict[str, Any] = {
     "description": (
         "A CPSA 4.4.9 message term: an identifier atom string (e.g. client_random, K_ab), "
         "a quoted constant tag literal (e.g. '\"tag_v1\"'), or a prefix S-expression list [operator, ...args] where operator "
-        "is strictly one of: enc, hash, cat, pubk, privk, invk, ltk, bltk, exp, gen, mul, rec, one."
+        "is one of the built-in operators (enc, hash, cat, pubk, privk, invk, ltk, bltk, exp, gen, mul, rec, one) "
+        "or a declared top-level defmacro name."
     ),
     "anyOf": [
         {"type": "string", "description": "Declared variable identifier or constant tag string"},
@@ -281,16 +307,30 @@ CPSA_DESUGAR_MAP: Dict[str, str] = {
 }
 
 
-def desugar_term_tree(term: Any) -> Any:
-    """Recursively desugars foreign/hallucinated crypto operators and dictionary nodes to canonical CPSA primitives."""
+def desugar_term_tree(
+    term: Any,
+    declared_macros: Optional[Dict[str, int]] = None,
+) -> Any:
+    """Recursively desugars foreign/hallucinated crypto operators and dictionary nodes to canonical CPSA primitives.
+
+    Any operator explicitly declared in `declared_macros` is preserved verbatim so user-defined
+    `(defmacro ...)` names are never rewritten by the foreign-operator desugaring map.
+    """
     if isinstance(term, list):
         if not term:
             return term
         normalized_list = list(term)
         operator = normalized_list[0]
-        if isinstance(operator, str) and operator in CPSA_DESUGAR_MAP:
+        if (
+            isinstance(operator, str)
+            and operator in CPSA_DESUGAR_MAP
+            and not (declared_macros and operator in declared_macros)
+        ):
             normalized_list[0] = CPSA_DESUGAR_MAP[operator]
-        return [desugar_term_tree(subterm) for subterm in normalized_list]
+        return [
+            desugar_term_tree(subterm, declared_macros=declared_macros)
+            for subterm in normalized_list
+        ]
 
     if isinstance(term, int) and not isinstance(term, bool):
         return f'"{term}"'
@@ -302,9 +342,9 @@ def desugar_term_tree(term: Any) -> Any:
                 val = term[key]
                 return f'"{val}"' if isinstance(val, int) and not isinstance(val, bool) else val
         if "term" in term:
-            return desugar_term_tree(term["term"])
+            return desugar_term_tree(term["term"], declared_macros=declared_macros)
         if "args" in term and isinstance(term.get("op"), str):
-            return desugar_term_tree([term["op"]] + term["args"])
+            return desugar_term_tree([term["op"]] + term["args"], declared_macros=declared_macros)
         for val in term.values():
             if isinstance(val, str):
                 return val
@@ -316,14 +356,15 @@ def validate_cpsa_term_syntax(
     term: Any,
     algebra: CPSAMessageAlgebra = "basic",
     path: str = "term",
+    declared_macros: Optional[Dict[str, int]] = None,
 ) -> None:
     """Statically validates that a term tree conforms strictly to MITRE CPSA 4.4.9 grammar.
 
     Enforces:
     1. Rejection of structural keywords (defrole, defskeleton, send, recv, vars, etc.) inside terms.
-    2. Operator existence in the authorized CPSA 4.4.9 signature (Tables 10.3 & 10.5).
+    2. Operator existence in the authorized CPSA 4.4.9 signature (Tables 10.3 & 10.5) or `declared_macros`.
     3. Message algebra compatibility (forbidding DH operators under 'basic' algebra).
-    4. Strict operator arity matching Tables 10.3 & 10.5.
+    4. Strict operator and macro arity matching Tables 10.3 & 10.5 and macro parameter lists.
     5. Inductive validation of all subterms.
 
     Raises:
@@ -350,8 +391,27 @@ def validate_cpsa_term_syntax(
                 f"Valid CPSA 4.4.9 term operators: {sorted(list(CPSA_ALL_OPERATORS))}"
             )
 
-        # 2. Operator Keyword Authorization
+        arguments = term[1:]
+        arity = len(arguments)
+
+        # 2. Declared top-level `defmacro` call validation
         if operator not in CPSA_ALL_OPERATORS:
+            if declared_macros and operator in declared_macros:
+                expected_macro_arity = declared_macros[operator]
+                if arity != expected_macro_arity:
+                    raise ValueError(
+                        f"Macro '{operator}' at '{path}' expects exactly {expected_macro_arity} arguments, "
+                        f"got {arity}: {term}"
+                    )
+                for idx, subterm in enumerate(arguments, 1):
+                    validate_cpsa_term_syntax(
+                        subterm,
+                        algebra=algebra,
+                        path=f"{path}[{idx}]",
+                        declared_macros=declared_macros,
+                    )
+                return
+
             raise ValueError(
                 f"Unknown operator keyword '{operator}' at '{path}'. "
                 f"Valid CPSA 4.4.9 operators: {sorted(list(CPSA_ALL_OPERATORS))}"
@@ -365,8 +425,6 @@ def validate_cpsa_term_syntax(
             )
 
         # 4. Arity Validation
-        arguments = term[1:]
-        arity = len(arguments)
         expected_arity = CPSA_OPERATOR_ARITY.get(operator)
 
         if isinstance(expected_arity, int):
@@ -392,7 +450,12 @@ def validate_cpsa_term_syntax(
 
         # 5. Inductive Recursive Subterm Validation
         for idx, subterm in enumerate(arguments, 1):
-            validate_cpsa_term_syntax(subterm, algebra=algebra, path=f"{path}[{idx}]")
+            validate_cpsa_term_syntax(
+                subterm,
+                algebra=algebra,
+                path=f"{path}[{idx}]",
+                declared_macros=declared_macros,
+            )
     else:
         raise ValueError(
             f"Invalid term node at '{path}'. Expected string atom, integer, or nested operator list, got {type(term).__name__}."
