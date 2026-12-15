@@ -13,6 +13,10 @@ from rfc_llm.generate_think.think_schema import SynthesizedReasoningSteps
 from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
 from rfc_llm.logging_config import get_pipeline_logger
 from rfc_llm.prompt_loader import _unwrap_schema_envelope
+from rfc_llm.verification_engine.mitre_toolchain_extras import (
+    canonicalize_cpsa_scm,
+    semantic_cpsa_diff,
+)
 
 __all__ = [
     "VALID_TARGET_FORMATS",
@@ -23,6 +27,7 @@ __all__ = [
     "classify_compiler_error",
     "detect_repetition_loop",
     "audit_think_for_dpo_leakage",
+    "verify_dpo_structural_diff",
     "_normalize_target_format",
     "_normalize_json_system_prompt_mode",
     "_format_sexpr",
@@ -51,6 +56,7 @@ __all__ = [
 ]
 
 logger = get_pipeline_logger("think_synthesizer")
+hygiene_logger = get_pipeline_logger("dataset_hygiene")
 
 VALID_TARGET_FORMATS = ("scm", "json")
 VALID_JSON_SYSTEM_PROMPT_MODES = ("compact", "schema", "stage2")
@@ -1009,12 +1015,45 @@ def _total_scm_comment_chars(scm_text: str) -> int:
     return sum(end - start for start, end in _find_sexpr_spans(scm_text, "comment", top_level_only=False))
 
 
+def verify_dpo_structural_diff(rejected_scm: str, chosen_scm: str) -> Tuple[bool, str]:
+    """Verifies a genuine structural S-expression difference via MITRE `cpsa4diff -i comment`.
+
+    Returns `(has_structural_diff, diff_summary)`. Logs at `WARNING` when a pair has zero
+    structural diff modulo comments so no-op / formatting-only pairs can be filtered out.
+    """
+    diff_res = semantic_cpsa_diff(
+        rejected_scm,
+        chosen_scm,
+        ignore_keywords=("comment",),
+    )
+    if not diff_res.has_structural_diff:
+        hygiene_logger.warning(
+            "DPO pair has ZERO structural diff via cpsa4diff -i comment "
+            "(used_binary=%s, duration_ms=%.2f, error=%s)",
+            diff_res.used_binary,
+            diff_res.duration_ms,
+            diff_res.error,
+        )
+        return False, (diff_res.diff_output or diff_res.error or "No structural diff (cpsa4diff -i comment)")
+
+    hygiene_logger.debug(
+        "Verified structural DPO diff via cpsa4diff -i comment "
+        "(used_binary=%s, diff_sexprs=%d, parse_error=%s, duration_ms=%.2f)",
+        diff_res.used_binary,
+        diff_res.diff_sexprs_count,
+        bool(diff_res.error),
+        diff_res.duration_ms,
+    )
+    return True, (diff_res.diff_output or "")
+
+
 def _normalize_dpo_scm_pair(
     chosen_scm: str,
     rejected_scm: str,
     rfc_title: str = "",
     protocol_name: str = "",
     compiler_diagnostic: str = "",
+    canonicalize: bool = True,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """Symmetrically cleans and harmonizes a `(chosen_scm, rejected_scm)` DPO pair while ALWAYS
     keeping executable `(herald ...)` forms intact:
@@ -1024,6 +1063,8 @@ def _normalize_dpo_scm_pair(
       while preserving the real executable herald option diff (`(algebra diffie-hellman)` / search flags).
     - On all other errors, mirrors `chosen`'s exact `(herald ...)` onto `rejected` so BOTH sides
       retain the executable herald intact with zero herald asymmetry (`herald_identical == True`).
+    - When `canonicalize=True`, canonicalizes BOTH sides through MITRE `cpsa4pp` ONLY when BOTH
+      sides parse cleanly, eliminating whitespace/indentation bias without dropping syntax mutants.
     """
     err_cat = classify_compiler_error(compiler_diagnostic)
     preserve_herald_option_diff = err_cat in ("dh_herald", "timeout_snowball")
@@ -1069,6 +1110,34 @@ def _normalize_dpo_scm_pair(
                     rejected_clean[: r_herald[0]] + new_r_herald + rejected_clean[r_herald[1] :]
                 ).strip()
 
+    cpsa4pp_canonicalized = False
+    if canonicalize and chosen_clean and rejected_clean:
+        chosen_canon, chosen_pp_ok = canonicalize_cpsa_scm(
+            chosen_clean,
+            preserve_header_banner=False,
+        )
+        rejected_canon, rejected_pp_ok = canonicalize_cpsa_scm(
+            rejected_clean,
+            preserve_header_banner=False,
+        )
+        if chosen_pp_ok and rejected_pp_ok:
+            chosen_clean = chosen_canon.strip()
+            rejected_clean = rejected_canon.strip()
+            cpsa4pp_canonicalized = True
+            hygiene_logger.debug(
+                "Canonicalized DPO .scm pair via cpsa4pp (protocol=%s, err_cat=%s)",
+                protocol_name or rfc_title or "unknown",
+                err_cat,
+            )
+        else:
+            hygiene_logger.debug(
+                "Retained raw formatting for DPO .scm pair (protocol=%s, err_cat=%s, chosen_pp_ok=%s, rejected_pp_ok=%s)",
+                protocol_name or rfc_title or "unknown",
+                err_cat,
+                chosen_pp_ok,
+                rejected_pp_ok,
+            )
+
     c_herald_final = _extract_herald_form(chosen_clean) if chosen_clean else None
     r_herald_final = _extract_herald_form(rejected_clean) if rejected_clean else None
     herald_identical = (c_herald_final[2] if c_herald_final else "") == (
@@ -1088,7 +1157,18 @@ def _normalize_dpo_scm_pair(
         "comment_delta_chars": comment_delta_chars,
         "code_diff_lines": code_diff_lines,
         "is_dh": is_dh,
+        "cpsa4pp_canonicalized": cpsa4pp_canonicalized,
     }
+    hygiene_logger.debug(
+        "Normalized DPO .scm pair (protocol=%s, err_cat=%s, herald_identical=%s, "
+        "comment_delta_chars=%d, code_diff_lines=%d, cpsa4pp_canonicalized=%s)",
+        protocol_name or rfc_title or "unknown",
+        err_cat,
+        herald_identical,
+        comment_delta_chars,
+        code_diff_lines,
+        cpsa4pp_canonicalized,
+    )
     return chosen_clean, rejected_clean, metrics
 
 

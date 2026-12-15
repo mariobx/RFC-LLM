@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from rfc_llm.code_generation.cpsa_scheme_emitter import emit_cpsa_scheme
 from rfc_llm.generate_think.hygiene import (
+    _clean_compiler_diagnostic,
     _extract_herald_form,
     _find_sexpr_spans,
     _remove_sexpr_spans_cleanly,
@@ -38,6 +39,11 @@ from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtoco
 from rfc_llm.logging_config import get_pipeline_logger
 from rfc_llm.system_config import SYSTEM_CONFIG
 from rfc_llm.verification_engine.mitre_goal_verifier import execute_mitre_goal_verification
+from rfc_llm.verification_engine.mitre_toolchain_extras import (
+    canonicalize_cpsa_scm,
+    expand_cpsa_macros,
+    semantic_cpsa_diff,
+)
 from rfc_llm.verification_engine.roletran_executability_gate import verify_role_executability
 
 logger = get_pipeline_logger("mutant_dpo_generator")
@@ -89,14 +95,28 @@ def _run_roletran_check(scm_text: str, timeout_seconds: float = 8.0) -> Tuple[bo
         return True, ""
 
 
-def _verify_goalsat_regression(chosen_scm: str, mutant_scm: str, timeout_seconds: float = 10.0) -> Tuple[bool, str]:
+def _verify_goalsat_regression(
+    chosen_scm: str,
+    mutant_scm: str,
+    timeout_seconds: float = 10.0,
+    defect_label: str = "non-orig",
+) -> Tuple[bool, str]:
     """Confirms `mutant_scm` breaks at least one MITRE `defgoal` that `chosen_scm` satisfied."""
+    # Expand (defmacro ...) forms if present so generate_mitre_goals_scm sees all roles/skeletons
+    eff_chosen = chosen_scm
+    eff_mutant = mutant_scm
+    if "(defmacro" in _strip_scm_line_comments_and_strings(chosen_scm):
+        exp_c, ok_c = expand_cpsa_macros(chosen_scm, timeout_seconds=timeout_seconds)
+        exp_m, ok_m = expand_cpsa_macros(mutant_scm, timeout_seconds=timeout_seconds)
+        if ok_c and ok_m:
+            eff_chosen, eff_mutant = exp_c, exp_m
+
     with tempfile.TemporaryDirectory(prefix="rfc_llm_mut_gs_") as td:
         td_path = Path(td)
         c_file = td_path / "chosen.scm"
         m_file = td_path / "mutant.scm"
-        c_file.write_text(chosen_scm, encoding="utf-8")
-        m_file.write_text(mutant_scm, encoding="utf-8")
+        c_file.write_text(eff_chosen, encoding="utf-8")
+        m_file.write_text(eff_mutant, encoding="utf-8")
         c_rep = execute_mitre_goal_verification(c_file, output_dir=td_path / "c_out", timeout_seconds=int(timeout_seconds))
         if not c_rep.executed or c_rep.satisfied_count == 0:
             return False, ""
@@ -106,8 +126,21 @@ def _verify_goalsat_regression(chosen_scm: str, mutant_scm: str, timeout_seconds
         if m_rep.satisfied_count < c_rep.satisfied_count or m_rep.counterexample_count > c_rep.counterexample_count:
             broken = [g.target_description for g in m_rep.goals if not g.satisfied]
             detail = broken[0] if broken else "security goal counterexample"
-            return True, f"MITRE cpsa4goalsat security regression after dropping non-orig: {detail}"
+            return True, f"MITRE cpsa4goalsat security regression after dropping {defect_label}: {detail}"
         return False, ""
+
+
+def _find_spans_outside_defgoals(scm_text: str, keyword: str) -> List[Tuple[int, int]]:
+    """Finds all `(<keyword> ...)` spans NOT enclosed inside any top-level `(defgoal ...)` block."""
+    goal_spans = _find_sexpr_spans(scm_text, "defgoal", top_level_only=True)
+    raw_spans = _find_sexpr_spans(scm_text, keyword, top_level_only=False)
+    if not goal_spans:
+        return raw_spans
+    return [
+        (s, e)
+        for s, e in raw_spans
+        if not any(gs <= s and e <= ge for gs, ge in goal_spans)
+    ]
 
 
 def _split_sexpr_children(sexpr: str) -> List[str]:
@@ -268,7 +301,7 @@ def _mutate_scm_candidates(chosen_scm: str, is_dh: bool) -> List[Tuple[str, str,
                 break
 
     # 5. sort_mesg_enc_key: change an `skey` or `akey` sort declaration inside a role's `(vars ...)` to `mesg` (Equation 10.1 violation)
-    vars_spans = _find_sexpr_spans(chosen_scm, "vars", top_level_only=False)
+    vars_spans = _find_spans_outside_defgoals(chosen_scm, "vars")
     for vs, ve in vars_spans:
         v_text = chosen_scm[vs:ve]
         m = re.search(r"\(([^()]+?)\s+(skey|akey)\)", v_text)
@@ -280,6 +313,9 @@ def _mutate_scm_candidates(chosen_scm: str, is_dh: bool) -> List[Tuple[str, str,
 
     # 6. skeleton_non_orig_listener_conflict: add `(deflistener <non-orig-key>)` to a skeleton declaring `(non-orig <key>)`
     skel_spans = _find_sexpr_spans(chosen_scm, "defskeleton", top_level_only=True)
+    if not skel_spans:
+        # Handle MITRE-149 files defining skeletons inside `(defmacro ...)` forms
+        skel_spans = _find_spans_outside_defgoals(chosen_scm, "defskeleton")
     for ss, se in skel_spans:
         sk_text = chosen_scm[ss:se]
         non_spans = _find_sexpr_spans(sk_text, "non-orig", top_level_only=False)
@@ -287,6 +323,8 @@ def _mutate_scm_candidates(chosen_scm: str, is_dh: bool) -> List[Tuple[str, str,
             non_items = _split_sexpr_children(sk_text[non_spans[0][0] : non_spans[0][1]])
             if len(non_items) >= 2:
                 key_term = non_items[1]
+                if f"(deflistener {key_term})" in sk_text:
+                    continue
                 # Insert `(deflistener <key_term>)` immediately BEFORE `(non-orig ...)` (after `defstrand*`)
                 # so MITRE `cpsa4` reports the semantic error `non-orig <key> carried` rather than a
                 # declaration-ordering syntax error (`deflistener declaration too late`).
@@ -298,16 +336,39 @@ def _mutate_scm_candidates(chosen_scm: str, is_dh: bool) -> List[Tuple[str, str,
 
     # 7. missing_non_orig_security_defect: remove `(non-orig ...)` from BOTH skeletons and roles
     #    (verified via MITRE `cpsa4goalsat` + `goals.txt` regression!)
-    all_non_spans = _find_sexpr_spans(chosen_scm, "non-orig", top_level_only=False)
+    all_non_spans = _find_spans_outside_defgoals(chosen_scm, "non-orig")
     if all_non_spans:
         mut = _remove_sexpr_spans_cleanly(chosen_scm, all_non_spans)
         candidates.append(("missing_non_orig_security_defect", "stage6_cpsa4", "skeleton_wellformed", mut))
 
-    # 8. DH-specific surgical mutants:
-    #    (a) dh_rndx_in_uniq_orig: change `(uniq-gen <rndx_var>)` -> `(uniq-orig <rndx_var>)`
-    #    (b) dh_deprecated_base_sort: mutate an `expt` declaration in `(vars ...)` to deprecated `base`
+    # 8. missing_channel_auth_conf_defect: strip `(conf ...)` and `(auth ...)` channel-security
+    #    assumptions from roles/macros/skeletons (verified via MITRE `cpsa4goalsat` regression!)
+    channel_sec_spans = sorted(
+        _find_spans_outside_defgoals(chosen_scm, "conf")
+        + _find_spans_outside_defgoals(chosen_scm, "auth")
+    )
+    if channel_sec_spans:
+        mut = _remove_sexpr_spans_cleanly(chosen_scm, channel_sec_spans)
+        candidates.append(("missing_channel_auth_conf_defect", "stage6_cpsa4", "skeleton_wellformed", mut))
+
+    # 9. stateful_locn_wrong_sort: on MITRE stateful `(locn)` / `(load ...)` / `(stor ...)` protocols,
+    #    corrupt a `locn` variable declaration to `text` so `cpsa4` catches the sort algebra violation.
+    stripped_code = _strip_scm_line_comments_and_strings(chosen_scm)
+    if re.search(r"\(\s*(?:load|stor)\b", stripped_code):
+        for vs, ve in vars_spans:
+            v_text = chosen_scm[vs:ve]
+            m = re.search(r"\(([^()]+?)\s+(locn)\)", v_text)
+            if m:
+                mut_vars = v_text[: m.start(2)] + "text" + v_text[m.end(2) :]
+                mut = chosen_scm[:vs] + mut_vars + chosen_scm[ve:]
+                candidates.append(("stateful_locn_wrong_sort", "stage6_cpsa4", "sort_algebra", mut))
+                break
+
+    # 10. DH-specific surgical mutants:
+    #     (a) dh_rndx_in_uniq_orig: change `(uniq-gen <rndx_var>)` -> `(uniq-orig <rndx_var>)`
+    #     (b) dh_deprecated_base_sort: mutate an `expt` declaration in `(vars ...)` to deprecated `base`
     if is_dh:
-        ug_spans = _find_sexpr_spans(chosen_scm, "uniq-gen", top_level_only=False)
+        ug_spans = _find_spans_outside_defgoals(chosen_scm, "uniq-gen")
         if ug_spans:
             us, ue = ug_spans[0]
             mut_ug = chosen_scm[:us] + chosen_scm[us:ue].replace("(uniq-gen", "(uniq-orig", 1) + chosen_scm[ue:]
@@ -399,7 +460,21 @@ def _mutate_json_ast_candidates(chosen_ast_clean: Dict[str, Any]) -> List[Tuple[
             r.pop("non_originating", None)
         candidates.append(("missing_non_orig_security_defect", "stage6_cpsa4", "skeleton_wellformed", m_ast, None))
 
-    # 7. DH-specific JSON-IR mutants:
+    # 7. missing_channel_auth_conf_defect: strip confidential_channels and authenticated_channels
+    if (
+        any(r.get("confidential_channels") or r.get("authenticated_channels") for r in roles)
+        or any(sk.get("confidential_channels") or sk.get("authenticated_channels") for sk in skels)
+    ):
+        m_ast = copy.deepcopy(chosen_ast_clean)
+        for r in m_ast.get("roles") or []:
+            r.pop("confidential_channels", None)
+            r.pop("authenticated_channels", None)
+        for sk in m_ast.get("skeletons") or []:
+            sk.pop("confidential_channels", None)
+            sk.pop("authenticated_channels", None)
+        candidates.append(("missing_channel_auth_conf_defect", "stage6_cpsa4", "skeleton_wellformed", m_ast, None))
+
+    # 8. DH-specific JSON-IR mutants:
     #    (a) dh_rndx_in_uniq_orig: move a `unique_generated` `rndx` exponent into `unique_originating`
     #    (b) dh_deprecated_base_sort: mutate an `expt` variable sort to deprecated `base`
     if is_dh:
@@ -446,61 +521,135 @@ def generate_compiler_verified_mutant_dpo_pairs(
     pairs: List[DPOContrastivePair] = []
 
     if target_format == "scm":
-        clean_chosen = _strip_all_scm_comments(chosen_target).strip()
-        if not clean_chosen:
+        clean_chosen_raw = _strip_all_scm_comments(chosen_target).strip()
+        if not clean_chosen_raw:
             return []
-        chosen_hash = compute_functional_body_sha256(clean_chosen, "scm")
-        stripped_chosen = _strip_scm_line_comments_and_strings(clean_chosen)
+        chosen_canon_raw, chosen_pp_ok = canonicalize_cpsa_scm(
+            clean_chosen_raw,
+            preserve_header_banner=False,
+        )
+        clean_chosen_canon = chosen_canon_raw.strip() if chosen_pp_ok else clean_chosen_raw
+        chosen_hash = compute_functional_body_sha256(clean_chosen_canon, "scm")
+        stripped_chosen = _strip_scm_line_comments_and_strings(clean_chosen_canon)
         is_dh = bool(
             re.search(r"\(\s*defprotocol\s+[^\s()\"]+\s+diffie-hellman(?:\s|\)|$)", stripped_chosen)
             or re.search(r"\(\s*algebra\s+diffie-hellman\s*\)", stripped_chosen)
         )
-        c_herald = _extract_herald_form(clean_chosen)
 
-        for mut_name, stage_lbl, err_cat, mut_scm in _mutate_scm_candidates(clean_chosen, is_dh=is_dh):
+        # Lazily check whether chosen itself is roletran-executable (classic channel-less MITRE-149
+        # specs pass cpsa4 cleanly while lacking channel args required by cpsa4roletran).
+        chosen_rt_ok: Optional[bool] = None
+        chosen_c4_ok: Optional[bool] = None
+
+        for mut_name, stage_lbl, err_cat, mut_scm in _mutate_scm_candidates(clean_chosen_canon, is_dh=is_dh):
             if len(pairs) >= max_mutants:
                 break
-            clean_mut = _strip_all_scm_comments(mut_scm).strip()
-            mut_hash = compute_functional_body_sha256(clean_mut, "scm")
+            clean_mut_raw = _strip_all_scm_comments(mut_scm).strip()
+            mut_canon_raw, mut_pp_ok = canonicalize_cpsa_scm(
+                clean_mut_raw,
+                preserve_header_banner=False,
+            )
+            if chosen_pp_ok and mut_pp_ok:
+                pair_chosen = clean_chosen_canon
+                pair_mut = mut_canon_raw.strip()
+            else:
+                pair_chosen = clean_chosen_raw
+                pair_mut = clean_mut_raw
+
+            mut_hash = compute_functional_body_sha256(pair_mut, "scm")
             if not mut_hash or mut_hash == chosen_hash or mut_hash in seen_hashes:
                 continue
 
+            # Verify genuine structural S-expression diff via MITRE cpsa4diff -i comment
+            diff_res = semantic_cpsa_diff(pair_mut, pair_chosen, ignore_keywords=("comment",))
+            if not diff_res.has_structural_diff:
+                logger.debug(
+                    "Skipping mutant '%s': cpsa4diff -i comment confirmed zero structural diff",
+                    mut_name,
+                )
+                continue
+
+            effective_stage = stage_lbl
             # Verify mutant genuinely fails MITRE's actual binary!
             if mut_name == "missing_non_orig_security_defect":
-                regressed, diag = _verify_goalsat_regression(clean_chosen, clean_mut)
+                regressed, diag = _verify_goalsat_regression(
+                    pair_chosen,
+                    pair_mut,
+                    defect_label="non-orig",
+                )
+                if not regressed:
+                    continue
+            elif mut_name == "missing_channel_auth_conf_defect":
+                regressed, diag = _verify_goalsat_regression(
+                    pair_chosen,
+                    pair_mut,
+                    defect_label="conf/auth channel assumptions",
+                )
                 if not regressed:
                     continue
             elif stage_lbl == "stage5_roletran":
-                rt_ok, diag = _run_roletran_check(clean_mut)
-                if rt_ok:
-                    # Fallback check: did cpsa4 itself reject it?
-                    c4_ok, diag = _run_cpsa4_check(clean_mut)
+                if chosen_rt_ok is None:
+                    chosen_rt_ok, _ = _run_roletran_check(pair_chosen)
+                if chosen_rt_ok:
+                    rt_ok, diag = _run_roletran_check(pair_mut)
+                    if rt_ok:
+                        # Fallback check: did cpsa4 itself reject it?
+                        c4_ok, diag = _run_cpsa4_check(pair_mut)
+                        if c4_ok:
+                            continue
+                        effective_stage = "stage6_cpsa4"
+                else:
+                    # Chosen uses channel-less classic CPSA; verify mutation directly via cpsa4!
+                    if chosen_c4_ok is None:
+                        chosen_c4_ok, _ = _run_cpsa4_check(pair_chosen)
+                    if not chosen_c4_ok:
+                        continue
+                    c4_ok, diag = _run_cpsa4_check(pair_mut)
                     if c4_ok:
                         continue
+                    effective_stage = "stage6_cpsa4"
             else:
-                c4_ok, diag = _run_cpsa4_check(clean_mut)
+                if chosen_c4_ok is None:
+                    chosen_c4_ok, _ = _run_cpsa4_check(pair_chosen)
+                if not chosen_c4_ok:
+                    continue
+                c4_ok, diag = _run_cpsa4_check(pair_mut)
                 if c4_ok:
                     continue
 
             seen_hashes.add(mut_hash)
-            m_herald = _extract_herald_form(clean_mut)
+            c_herald = _extract_herald_form(pair_chosen)
+            m_herald = _extract_herald_form(pair_mut)
             herald_identical = (c_herald[2] if c_herald else "") == (m_herald[2] if m_herald else "")
-            diff_lines = _count_diff_lines(clean_mut, clean_chosen)
+            diff_lines = _count_diff_lines(pair_mut, pair_chosen)
             if diff_lines == 0:
                 continue
 
+            logger.debug(
+                "Admitted compiler-verified .scm mutant '%s' (stage=%s, err_cat=%s, "
+                "cpsa4pp=%s, diff_sexprs=%d, diff_lines=%d)",
+                mut_name,
+                effective_stage,
+                err_cat,
+                chosen_pp_ok and mut_pp_ok,
+                diff_res.diff_sexprs_count,
+                diff_lines,
+            )
             pairs.append(
                 DPOContrastivePair(
-                    stage=stage_lbl,
+                    stage=effective_stage,
                     attempt_number=0,
                     pair_source="compiler_mutant",
                     mutation_type=mut_name,
-                    compiler_diagnostic=diag or f"Compiler rejected mutant ({mut_name})",
+                    compiler_diagnostic=_clean_compiler_diagnostic(
+                        diag,
+                        fallback=f"Compiler rejected mutant ({mut_name})",
+                    ),
                     rag_query=None,
                     retrieved_chunk_ids=[],
                     prompt_messages=prompt_messages,
-                    chosen_response=clean_chosen,
-                    rejected_response=clean_mut,
+                    chosen_response=pair_chosen,
+                    rejected_response=pair_mut,
                     is_dh=is_dh,
                     error_category=err_cat,
                     chosen_body_sha256=chosen_hash,
@@ -561,7 +710,17 @@ def generate_compiler_verified_mutant_dpo_pairs(
                     mut_scm_path = emit_cpsa_scheme(mut_spec, Path(td))
                     mut_scm_text = mut_scm_path.read_text(encoding="utf-8")
                 if mut_name == "missing_non_orig_security_defect" and chosen_scm_ref:
-                    verified_failure, diag = _verify_goalsat_regression(chosen_scm_ref, mut_scm_text)
+                    verified_failure, diag = _verify_goalsat_regression(
+                        chosen_scm_ref,
+                        mut_scm_text,
+                        defect_label="non-orig",
+                    )
+                elif mut_name == "missing_channel_auth_conf_defect" and chosen_scm_ref:
+                    verified_failure, diag = _verify_goalsat_regression(
+                        chosen_scm_ref,
+                        mut_scm_text,
+                        defect_label="conf/auth channel assumptions",
+                    )
                 elif stage_lbl == "stage5_roletran":
                     rt_ok, diag = _run_roletran_check(mut_scm_text)
                     verified_failure = not rt_ok
@@ -593,7 +752,10 @@ def generate_compiler_verified_mutant_dpo_pairs(
                 attempt_number=0,
                 pair_source="compiler_mutant",
                 mutation_type=mut_name,
-                compiler_diagnostic=diag or f"Compiler rejected JSON-IR mutant ({mut_name})",
+                compiler_diagnostic=_clean_compiler_diagnostic(
+                    diag,
+                    fallback=f"Compiler rejected JSON-IR mutant ({mut_name})",
+                ),
                 rag_query=None,
                 retrieved_chunk_ids=[],
                 prompt_messages=prompt_messages,

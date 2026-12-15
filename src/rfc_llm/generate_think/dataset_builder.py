@@ -30,6 +30,7 @@ from rfc_llm.generate_think.hygiene import (
     audit_think_for_dpo_leakage,
     classify_compiler_error,
     compute_functional_body_sha256,
+    verify_dpo_structural_diff,
 )
 from rfc_llm.generate_think.mutant_dpo_generator import generate_compiler_verified_mutant_dpo_pairs
 from rfc_llm.generate_think.think_schema import DPOContrastivePair, ThinkArtifactBundle
@@ -38,6 +39,10 @@ from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtoco
 from rfc_llm.logging_config import get_pipeline_logger
 from rfc_llm.prompt_loader import PROMPT_PROTOCOL_EXTRACTION, load_prompt
 from rfc_llm.verification_engine.crypto_regression_guard import audit_ast_dict_crypto_regression
+from rfc_llm.verification_engine.mitre_toolchain_extras import (
+    canonicalize_cpsa_scm,
+    semantic_cpsa_diff,
+)
 
 __all__ = [
     "TIER_RANK",
@@ -62,6 +67,7 @@ __all__ = [
 ]
 
 logger = get_pipeline_logger("think_synthesizer")
+dataset_logger = get_pipeline_logger("dataset_builder")
 
 # Quality tier ranking for filtering
 TIER_RANK: Dict[str, int] = {
@@ -188,6 +194,8 @@ def build_dpo_audit_report(
     positive_think_bias = 0
     invalid_herald_asymmetry = 0
     missing_herald_count = 0
+    cpsa4pp_canonicalized_count = 0
+    cpsa4diff_verified_count = 0
 
     for rec in dpo_records:
         src = str(rec.get("pair_source") or "repair_log")
@@ -204,10 +212,47 @@ def build_dpo_audit_report(
 
         if fmt == "scm":
             chosen_txt = str(rec.get("chosen_response") or "")
+            if not chosen_txt and isinstance(rec.get("chosen"), list) and rec["chosen"]:
+                chosen_txt = str(rec["chosen"][-1].get("content") or "")
             if "</think>" in chosen_txt:
                 chosen_txt = chosen_txt.split("</think>", 1)[1].strip()
+            else:
+                chosen_txt = chosen_txt.strip()
+
+            rejected_txt = str(rec.get("rejected_response") or "")
+            if not rejected_txt and isinstance(rec.get("rejected"), list) and rec["rejected"]:
+                rejected_txt = str(rec["rejected"][-1].get("content") or "")
+            if "</think>" in rejected_txt:
+                rejected_txt = rejected_txt.split("</think>", 1)[1].strip()
+            else:
+                rejected_txt = rejected_txt.strip()
+
             if _extract_herald_form(chosen_txt) is None:
                 missing_herald_count += 1
+
+            explicit_pp = rec.get("cpsa4pp_canonicalized")
+            if isinstance(explicit_pp, bool):
+                if explicit_pp:
+                    cpsa4pp_canonicalized_count += 1
+            elif chosen_txt and rejected_txt:
+                c_canon, c_ok = canonicalize_cpsa_scm(chosen_txt, preserve_header_banner=False)
+                r_canon, r_ok = canonicalize_cpsa_scm(rejected_txt, preserve_header_banner=False)
+                if c_ok and r_ok and c_canon.strip() == chosen_txt and r_canon.strip() == rejected_txt:
+                    cpsa4pp_canonicalized_count += 1
+
+            explicit_diff = rec.get("cpsa4diff_verified")
+            if isinstance(explicit_diff, bool):
+                if explicit_diff:
+                    cpsa4diff_verified_count += 1
+            elif chosen_txt and rejected_txt:
+                diff_res = semantic_cpsa_diff(rejected_txt, chosen_txt, ignore_keywords=("comment",))
+                if diff_res.used_binary and diff_res.has_structural_diff and not diff_res.error:
+                    cpsa4diff_verified_count += 1
+        else:
+            if rec.get("cpsa4pp_canonicalized") is True:
+                cpsa4pp_canonicalized_count += 1
+            if rec.get("cpsa4diff_verified") is True:
+                cpsa4diff_verified_count += 1
 
     audit_passed = (
         nonzero_comment_delta == 0
@@ -215,7 +260,7 @@ def build_dpo_audit_report(
         and invalid_herald_asymmetry == 0
         and missing_herald_count == 0
     )
-    return {
+    report = {
         "target_format": fmt,
         "total_pairs": len(dpo_records),
         "by_pair_source": by_source,
@@ -225,8 +270,21 @@ def build_dpo_audit_report(
         "invalid_herald_asymmetry_count": invalid_herald_asymmetry,
         "missing_herald_count": missing_herald_count,
         "all_heralds_present": missing_herald_count == 0,
+        "cpsa4pp_canonicalized_count": cpsa4pp_canonicalized_count,
+        "cpsa4diff_verified_count": cpsa4diff_verified_count,
         "audit_passed": audit_passed,
     }
+    dataset_logger.info(
+        "DPO audit report (format=%s, total=%d, cpsa4pp_canon=%d, cpsa4diff_verified=%d, "
+        "missing_heralds=%d, audit_passed=%s)",
+        fmt,
+        len(dpo_records),
+        cpsa4pp_canonicalized_count,
+        cpsa4diff_verified_count,
+        missing_herald_count,
+        audit_passed,
+    )
+    return report
 
 
 def _build_sft_and_dpo_records(
@@ -335,6 +393,9 @@ def _build_sft_and_dpo_records(
 
     dpo_pairs: List[DPOContrastivePair] = []
     seen_rejected_hashes: Set[str] = set()
+    dropped_no_structural_diff = 0
+    cpsa4pp_canonicalized_pairs = 0
+    cpsa4diff_verified_pairs = 0
     for stage_key, stage_label in (
         ("stage5_preflight_gate", "stage5_roletran"),
         ("stage6_cpsa4_solver", "stage6_cpsa4"),
@@ -442,11 +503,31 @@ def _build_sft_and_dpo_records(
                 comment_delta_chars = int(pair_metrics["comment_delta_chars"])
                 code_diff_lines = int(pair_metrics["code_diff_lines"])
                 is_dh = bool(pair_metrics["is_dh"])
+                pair_pp_canonicalized = bool(pair_metrics.get("cpsa4pp_canonicalized", False))
 
             if not chosen_func_hash or not rejected_func_hash or chosen_func_hash == rejected_func_hash:
                 continue
             if rejected_func_hash in seen_rejected_hashes:
                 continue
+
+            if fmt == "scm":
+                has_struct_diff, _diff_summary = verify_dpo_structural_diff(
+                    rejected_for_dpo,
+                    chosen_for_dpo,
+                )
+                if not has_struct_diff:
+                    dropped_no_structural_diff += 1
+                    dataset_logger.warning(
+                        "Dropping DPO repair_log pair with zero structural diff (cpsa4diff -i comment) "
+                        "for %s (%s attempt #%s)",
+                        rfc_id,
+                        stage_label,
+                        att.get("attempt_number"),
+                    )
+                    continue
+                if pair_pp_canonicalized:
+                    cpsa4pp_canonicalized_pairs += 1
+                cpsa4diff_verified_pairs += 1
 
             if dpo_include_think:
                 leak_audit = audit_think_for_dpo_leakage(
@@ -520,6 +601,17 @@ def _build_sft_and_dpo_records(
                 existing_rejected_hashes=seen_rejected_hashes,
             )
             for mp in mutant_pairs:
+                if fmt == "scm":
+                    has_struct_diff, _ = verify_dpo_structural_diff(mp.rejected_response, mp.chosen_response)
+                    if not has_struct_diff:
+                        dropped_no_structural_diff += 1
+                        dataset_logger.warning(
+                            "Dropping compiler_mutant DPO pair (%s) with zero structural diff for %s",
+                            mp.mutation_type,
+                            rfc_id,
+                        )
+                        continue
+                    cpsa4diff_verified_pairs += 1
                 if dpo_include_think:
                     leak_audit = audit_think_for_dpo_leakage(
                         thinking_block,
@@ -535,6 +627,16 @@ def _build_sft_and_dpo_records(
                 seen_rejected_hashes.add(mp.rejected_body_sha256)
                 dpo_pairs.append(mp)
 
+    dataset_logger.info(
+        "Built SFT+DPO records for %s (format=%s, dpo_pairs=%d, dropped_no_structural_diff=%d, "
+        "cpsa4pp_canonicalized=%d, cpsa4diff_verified=%d)",
+        rfc_id,
+        fmt,
+        len(dpo_pairs),
+        dropped_no_structural_diff,
+        cpsa4pp_canonicalized_pairs,
+        cpsa4diff_verified_pairs,
+    )
     return sft_messages, dpo_pairs
 
 
