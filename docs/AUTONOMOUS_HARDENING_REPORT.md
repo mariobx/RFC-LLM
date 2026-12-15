@@ -82,5 +82,27 @@ Every `rfc-llm think --mode deterministic --include-mutant-dpo` run across Itera
 
 ## 6. Test Verification
 
-- **Local full test suite (with MITRE CPSA 4.4.9 + local RFC corpus):** `291 passed` (0 failed, 0 skipped).
-- **Simulated clean CI (zero gitignored RFCs, zero MITRE binaries):** `274 passed, 17 skipped` (0 failed).
+- **Local full test suite (with MITRE CPSA 4.4.9 + local RFC corpus):** `358 passed` (0 failed, 0 skipped; +65 dedicated new tests).
+- **Simulated clean CI (zero gitignored RFCs, zero MITRE binaries):** `325 passed, 33 skipped` (0 failed).
+
+---
+
+## 7. Phase 2 Expansion (`feat/mitre-toolchain-ir-multitask-rlvr`)
+
+Built directly on top of `autonomous/cpsa-fidelity-iteration` (`57d1851`) across 5 high-ROI pillars (skipping Coq/Prolog/LaTeX):
+
+1. **MITRE Binary Toolchain Expansion (`mitre_toolchain_extras.py`, `system_config.py`, `roletran_executability_gate.py`, `mitre_build_orchestrator.py`, `trajectory_metadata_exporter.py`):**
+   - Added `cpsa4pp` (canonical pretty-printing + `--json` stream parsing), `cpsa4diff -i comment` (structural S-expr diff + non-skeleton cross-check), `cpsa4sas -a <algebra>` (first-order Shape Analysis Sentences written to `<stem>_sas.txt` and hydrated into trajectories/findings), and `cpsa4prot -e` (automatic macro pre-expansion before `cpsa4roletran`).
+2. **Expressive MITRE CPSA 4.4.9 IR, Emitter & Prompts (`protocol_syntax_tree.py`, `role_models.py`, `skeleton_models.py`, `term_normalizer.py`, `cpsa_grammar.py`, `cpsa_scheme_emitter.py`, `crypto_regression_guard.py`, `mitre_goal_verifier.py`, `prompts/`):**
+   - Added first-class `CPSAMacroDefinition` (`(defmacro ...)`, cycle/arity/algebra/Eq-10.1 checked), `(conf ch)` / `(auth ch)` channel security assumptions on roles and skeletons, and `CPSASpecSecurityGoal` spec-driven `(defgoal ...)` verification.
+   - Updated `crypto_regression_guard.py` to count crypto ops over macro-expanded terms and forbid silently dropping `conf`/`auth` channel assumptions during repair.
+3. **MITRE-149 Gold Corpus, `$0` Curriculum Miner, 4-Task SFT & `cpsa4pp`/`cpsa4diff` DPO (`src/rfc_llm/training_data/`, `src/rfc_llm/generate_think/`):**
+   - `rfc-llm dataset mitre-149` live across all 149 MITRE examples (`$0.00`, 238s): `146/149` compiled (`3` timed out cleanly), `425` `cpsa4sas` formulas, `269` compiler-verified DPO mutants, `149/149` zero-CPSA-leakage reverse-specs (`defmacro=40`, `conf=18`, `auth=19`, `locn=12`, `defgoal=9`, `uniq-gen=20`, `herald_options=59`, `rule=31`).
+   - `rfc-llm dataset mine` live across `refrences/all_RFCs` + `refrences/global_standards` (`$0.00`, 171s): scanned `18,271` files, filtered `9,454`, deduplicated `7,077` eligible candidates across 6 regimes (`diffie_hellman=895`, `multi_party_3plus=866`, `stateful_ratchet=278`, `channel_layered_tls=209`, `commit_then_reveal=55`, `basic_two_party=4774`), surfacing top balanced targets (`rfc9202`, `rfc9449` DPoP, `rfc8705` mTLS, ACE Group OSCORE, Sigstore, MCP).
+   - `rfc-llm dataset build` live (`$0.00`, 24.4s on 3 verified RFC runs + 25 MITRE examples): emitted `275` 4-task SFT records (`forward_formalization=41`, `compiler_repair=84`, `semantic_sas_audit=42`, `defgoal_synthesis=108`), `59` DPO pairs (`59/59` `cpsa4pp`-canonicalized, `59/59` `cpsa4diff`-verified, `audit_passed: true`), `28` `grpo_prompts.jsonl`, `0` cross-split cluster/protocol leaks.
+4. **Live-Compiler GRPO / RLVR Reward Harness (`src/rfc_llm/rlvr/`, `docs/examples/grpo_trl_cpsa_example.py`, `rfc-llm rlvr`):**
+   - Multi-tier parallel MITRE-binary reward (`+1.0` GOLD, `+0.15` broken roletran, `-1.0` hard anti-cheat floor for plaintext/cross-role leaks/opaque recv stubs/vacuous secrecy/degenerate stubs) with TRL `GRPOTrainer` drop-in `make_trl_grpo_reward_func()` (~130–175 ms/rollout).
+5. **Live Haiku 5.5 Verification on Expressive IR (`$0.1938` total):**
+   - **RFC 9528 (EDHOC):** Zero-repair `GOLD` (`$0.0639`) with **14 real `(defmacro ...)` definitions** deriving `PRK_2e`, `KEYSTREAM_2`, `K_3`, `PRK_out`, `TH_2`, `TH_3`, `TH_4`, `MAC_2`, `MAC_3` honestly (zero static `skey` shortcuts!), upgrading from `PRINCIPAL_DISAGREEMENT` (`3/5` goals) to **`FULL_PARAMETER_AGREEMENT`, `SECRECY_PROVED`, `6/7` MITRE `defgoal`s satisfied (2 spec-extracted), and `3` `cpsa4sas` theorems**.
+   - **MCP 2026-07-28 Full Spec:** Modeled HTTPS with `5 (conf ...)` + `5 (auth ...)` clauses + `4` spec-extracted goals; anti-weakening guard blocked live `hash`-dropping repair patches, and non-vacuity check honestly caught `VACUOUS_SECRECY_DETECTED` and gated it at `BRONZE` (excluded from `GOLD`/SFT).
+
