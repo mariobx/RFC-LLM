@@ -14,6 +14,7 @@ __all__ = [
     "PipelineConsoleFormatter",
     "configure_pipeline_logging",
     "get_pipeline_logger",
+    "log_structured_event",
     "PipelineMetricsCSVLogger",
 ]
 
@@ -46,6 +47,29 @@ class PipelineConsoleFormatter(logging.Formatter):
         return formatter.format(record)
 
 
+class _SafeConsoleStreamHandler(logging.StreamHandler):
+    """Console StreamHandler that follows live sys.stdout/sys.stderr and avoids closed capture streams."""
+
+    def __init__(self, use_stderr: bool = False) -> None:
+        self._use_stderr = use_stderr
+        super().__init__(sys.stderr if use_stderr else sys.stdout)
+
+    def setStream(self, stream: Any) -> Any:
+        if stream is sys.stderr:
+            self._use_stderr = True
+        elif stream is sys.stdout:
+            self._use_stderr = False
+        return super().setStream(stream)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        target = sys.stderr if self._use_stderr else sys.stdout
+        if self.stream is not target or getattr(self.stream, "closed", False):
+            self.stream = target
+        if self.stream is None or getattr(self.stream, "closed", False):
+            return
+        super().emit(record)
+
+
 def configure_pipeline_logging(
     log_level: int = logging.INFO,
     run_log_file: Optional[Path] = None,
@@ -73,7 +97,7 @@ def configure_pipeline_logging(
         _nl.propagate = False
 
     # 1. Console Handler
-    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler = _SafeConsoleStreamHandler()
     console_handler.setLevel(log_level)
     console_handler.setFormatter(PipelineConsoleFormatter())
     root_logger.addHandler(console_handler)
@@ -103,6 +127,69 @@ def configure_pipeline_logging(
 def get_pipeline_logger(subsystem: str) -> logging.Logger:
     """Returns a namespaced child logger for a specific pipeline subsystem."""
     return logging.getLogger(f"rfc_llm.{subsystem}")
+
+
+def _format_structured_value(value: Any) -> str:
+    """Formats a structured log field value cleanly into compact `key=value` logfmt syntax."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        formatted = f"{value:.4f}".rstrip("0")
+        if formatted.endswith("."):
+            formatted += "0"
+        return formatted
+    if isinstance(value, Path):
+        raw = str(value)
+    elif isinstance(value, (list, tuple, set)):
+        items = sorted(value, key=str) if isinstance(value, set) else list(value)
+        if not items:
+            return "[]"
+        if all(isinstance(v, (str, int, float, bool, Path)) for v in items):
+            raw = ",".join(str(v) for v in items)
+        else:
+            raw = json.dumps(items, separators=(",", ":"), default=str)
+    elif isinstance(value, dict):
+        raw = json.dumps(value, separators=(",", ":"), sort_keys=True, default=str)
+    else:
+        raw = str(value)
+
+    compact = " ".join(raw.replace("\r", " ").replace("\n", " ").split())
+    if len(compact) > 240:
+        compact = compact[:237] + "..."
+    if not compact or any(ch in compact for ch in (' ', '\t', '=', '"')):
+        escaped = compact.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return compact
+
+
+def log_structured_event(
+    logger: logging.Logger,
+    level: int,
+    event: str,
+    **fields: Any,
+) -> None:
+    """Emits a concise structured `event | key=value ...` telemetry record to `logger`.
+
+    Skips formatting when `logger` is not enabled for `level`, omits `None` fields to keep
+    logs readable, and logs via `logger.log(level, "%s", msg)` so literal `%` characters in
+    field values never break printf-style formatting.
+    """
+    if not logger.isEnabledFor(level):
+        return
+
+    parts: List[str] = []
+    for key, val in fields.items():
+        if val is None:
+            continue
+        clean_key = str(key).strip()
+        if not clean_key:
+            continue
+        parts.append(f"{clean_key}={_format_structured_value(val)}")
+
+    msg = f"{event} | {' '.join(parts)}" if parts else str(event)
+    logger.log(level, "%s", msg)
 
 
 class PipelineMetricsCSVLogger:

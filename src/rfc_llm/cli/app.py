@@ -1,4 +1,4 @@
-"""Root Typer CLI application for `rfc-llm` unifying `cpsa`, `think`, `split`, and `view`."""
+"""Root Typer CLI application for `rfc-llm` unifying `cpsa`, `think`, `split`, `view`, `dataset`, and `rlvr`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import typer
 from typer.core import TyperCommand
 
 from rfc_llm.cli.cpsa_cmd import cpsa_command
+from rfc_llm.cli.dataset_cmd import dataset_app
 from rfc_llm.cli.resume import LAST_RUN_SENTINEL
+from rfc_llm.cli.rlvr_cmd import rlvr_app
 from rfc_llm.cli.split_cmd import split_command
 from rfc_llm.cli.think_cmd import think_command
 from rfc_llm.cli.view_cmd import view_command
@@ -98,8 +100,8 @@ app = typer.Typer(
     name="rfc-llm",
     help=(
         "RFC-LLM: End-to-end synthesis of formally verified MITRE CPSA 4.4.9 models from IETF RFCs, "
-        "Phase 3 hindsight reasoning (<think>) dataset distillation, standards book splitting, "
-        "and interactive web visualization."
+        "Phase 3 hindsight reasoning (<think>) distillation, multi-task SFT/DPO/GRPO dataset building (`dataset`), "
+        "live-compiler RLVR reward scoring (`rlvr`), standards book splitting, and interactive visualization."
     ),
     no_args_is_help=True,
     add_completion=False,
@@ -128,6 +130,9 @@ app.command(
     cls=ViewCommand,
     context_settings={"help_option_names": ["-h", "--help"]},
 )(view_command)
+
+app.add_typer(dataset_app, name="dataset")
+app.add_typer(rlvr_app, name="rlvr")
 
 
 def main(argv: Optional[List[str]] = None) -> None:
