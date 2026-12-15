@@ -13,6 +13,10 @@ from rfc_llm.generate_think.think_schema import SynthesizedReasoningSteps
 from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
 from rfc_llm.logging_config import get_pipeline_logger
 from rfc_llm.prompt_loader import _unwrap_schema_envelope
+from rfc_llm.verification_engine.mitre_toolchain_extras import (
+    canonicalize_cpsa_scm,
+    semantic_cpsa_diff,
+)
 
 __all__ = [
     "VALID_TARGET_FORMATS",
@@ -23,6 +27,7 @@ __all__ = [
     "classify_compiler_error",
     "detect_repetition_loop",
     "audit_think_for_dpo_leakage",
+    "verify_dpo_structural_diff",
     "_normalize_target_format",
     "_normalize_json_system_prompt_mode",
     "_format_sexpr",
@@ -51,6 +56,7 @@ __all__ = [
 ]
 
 logger = get_pipeline_logger("think_synthesizer")
+hygiene_logger = get_pipeline_logger("dataset_hygiene")
 
 VALID_TARGET_FORMATS = ("scm", "json")
 VALID_JSON_SYSTEM_PROMPT_MODES = ("compact", "schema", "stage2")
@@ -788,12 +794,14 @@ def _normalize_scm_whitespace_for_hash(scm_text: str) -> str:
 
 
 def _strip_json_comment_and_herald_fields(obj: Any) -> Any:
-    """Recursively removes `herald_comment`, `herald_options`, and `comment` fields from a JSON object."""
+    """Recursively removes non-functional prose fields (`herald_comment`, `comment`, `description`,
+    `rfc_field`) from a JSON object while PRESERVING executable `herald_options` intact.
+    """
     if isinstance(obj, dict):
         return {
             k: _strip_json_comment_and_herald_fields(v)
             for k, v in obj.items()
-            if k not in ("herald_comment", "herald_options", "comment")
+            if k not in ("herald_comment", "comment", "description", "rfc_field")
         }
     if isinstance(obj, list):
         return [_strip_json_comment_and_herald_fields(item) for item in obj]
@@ -801,11 +809,12 @@ def _strip_json_comment_and_herald_fields(obj: Any) -> Any:
 
 
 def compute_functional_body_sha256(target_text: str, target_format: str = "scm") -> str:
-    """Computes a comment-invariant, herald-title-invariant, and snowball-option-invariant SHA-256
-    digest of the functional CPSA specification body.
+    """Computes a comment-invariant and herald-title-invariant SHA-256 digest of the functional
+    CPSA specification body, PRESERVING executable herald directives (`(algebra ...)`,
+    `(try-old-strands)`, `(check-nonces)`, `(reverse-nodes)`, `(bound ...)`, `(limit ...)`).
 
-    Used to reject comment-only / herald-only DPO diffs and deduplicate functionally identical
-    rejected attempts across repair iterations.
+    Used to reject comment-only / herald-title-only DPO diffs and deduplicate functionally identical
+    rejected attempts across repair iterations while treating real herald options as executable code.
     """
     fmt = _normalize_target_format(target_format)
     text = (target_text or "").strip()
@@ -823,7 +832,6 @@ def compute_functional_body_sha256(target_text: str, target_format: str = "scm")
 
     body = _strip_archival_scm_headers(text)
     body = _strip_all_scm_comments(body)
-    body = _strip_snowball_herald_options(body)
     herald_span = _extract_herald_form(body)
     if herald_span is not None:
         h_start, h_end, h_text = herald_span
@@ -1007,26 +1015,67 @@ def _total_scm_comment_chars(scm_text: str) -> int:
     return sum(end - start for start, end in _find_sexpr_spans(scm_text, "comment", top_level_only=False))
 
 
+def verify_dpo_structural_diff(rejected_scm: str, chosen_scm: str) -> Tuple[bool, str]:
+    """Verifies a genuine structural S-expression difference via MITRE `cpsa4diff -i comment`.
+
+    Returns `(has_structural_diff, diff_summary)`. Logs at `WARNING` when a pair has zero
+    structural diff modulo comments so no-op / formatting-only pairs can be filtered out.
+    """
+    diff_res = semantic_cpsa_diff(
+        rejected_scm,
+        chosen_scm,
+        ignore_keywords=("comment",),
+    )
+    if not diff_res.has_structural_diff:
+        hygiene_logger.warning(
+            "DPO pair has ZERO structural diff via cpsa4diff -i comment "
+            "(used_binary=%s, duration_ms=%.2f, error=%s)",
+            diff_res.used_binary,
+            diff_res.duration_ms,
+            diff_res.error,
+        )
+        return False, (diff_res.diff_output or diff_res.error or "No structural diff (cpsa4diff -i comment)")
+
+    hygiene_logger.debug(
+        "Verified structural DPO diff via cpsa4diff -i comment "
+        "(used_binary=%s, diff_sexprs=%d, parse_error=%s, duration_ms=%.2f)",
+        diff_res.used_binary,
+        diff_res.diff_sexprs_count,
+        bool(diff_res.error),
+        diff_res.duration_ms,
+    )
+    return True, (diff_res.diff_output or "")
+
+
 def _normalize_dpo_scm_pair(
     chosen_scm: str,
     rejected_scm: str,
     rfc_title: str = "",
     protocol_name: str = "",
     compiler_diagnostic: str = "",
+    canonicalize: bool = True,
 ) -> Tuple[str, str, Dict[str, Any]]:
-    """Symmetrically cleans and harmonizes a `(chosen_scm, rejected_scm)` DPO pair to eliminate
-    herald, snowball-option, and repair-comment reward-hacking shortcuts, returning
-    `(chosen_clean, rejected_clean, telemetry_metrics)`.
+    """Symmetrically cleans and harmonizes a `(chosen_scm, rejected_scm)` DPO pair while ALWAYS
+    keeping executable `(herald ...)` forms intact:
+    - Non-functional `(comment ...)` forms and `;` line comments are stripped identically from both
+      sides so `comment_delta_chars == 0` (zero comment-length reward-hacking shortcut).
+    - On `dh_herald` and `timeout_snowball` errors, harmonizes ONLY the quoted herald title string
+      while preserving the real executable herald option diff (`(algebra diffie-hellman)` / search flags).
+    - On all other errors, mirrors `chosen`'s exact `(herald ...)` onto `rejected` so BOTH sides
+      retain the executable herald intact with zero herald asymmetry (`herald_identical == True`).
+    - When `canonicalize=True`, canonicalizes BOTH sides through MITRE `cpsa4pp` ONLY when BOTH
+      sides parse cleanly, eliminating whitespace/indentation bias without dropping syntax mutants.
     """
-    is_alg_herald_err = classify_compiler_error(compiler_diagnostic) == "dh_herald"
+    err_cat = classify_compiler_error(compiler_diagnostic)
+    preserve_herald_option_diff = err_cat in ("dh_herald", "timeout_snowball")
+    is_alg_herald_err = err_cat == "dh_herald"
 
     def _clean_one(raw: str, ensure_dh: bool) -> str:
         if not raw or not str(raw).strip():
             return ""
         out = _strip_archival_scm_headers(raw)
         out = _clean_scm_herald_repair_logs(out, rfc_title=rfc_title, protocol_name=protocol_name)
-        out = _strip_repair_meta_comments_scm(out)
-        out = _strip_snowball_herald_options(out)
+        out = _strip_all_scm_comments(out)
         if ensure_dh:
             out = _ensure_dh_herald_consistency(out)
         return out.strip()
@@ -1037,7 +1086,8 @@ def _normalize_dpo_scm_pair(
     if chosen_clean and rejected_clean:
         c_herald = _extract_herald_form(chosen_clean)
         r_herald = _extract_herald_form(rejected_clean)
-        if not is_alg_herald_err:
+        if not preserve_herald_option_diff:
+            # Mirror chosen's exact executable herald onto rejected (keeps herald intact AND symmetric!)
             if c_herald is not None and r_herald is not None:
                 rejected_clean = (
                     rejected_clean[: r_herald[0]] + c_herald[2] + rejected_clean[r_herald[1] :]
@@ -1049,8 +1099,8 @@ def _normalize_dpo_scm_pair(
                     rejected_clean, [(r_herald[0], r_herald[1])]
                 ).strip()
         elif c_herald is not None and r_herald is not None:
-            # Even on dh_herald errors, harmonize ONLY the quoted herald title string so the
-            # sole herald signal is the missing/mismatched `(algebra diffie-hellman)` option.
+            # On dh_herald / timeout_snowball errors, harmonize ONLY the quoted herald title string
+            # so the sole herald signal is the real executable algebra / search-order directive diff.
             c_q = _extract_first_quoted_string_span(c_herald[2])
             r_q = _extract_first_quoted_string_span(r_herald[2])
             if c_q is not None and r_q is not None:
@@ -1059,6 +1109,34 @@ def _normalize_dpo_scm_pair(
                 rejected_clean = (
                     rejected_clean[: r_herald[0]] + new_r_herald + rejected_clean[r_herald[1] :]
                 ).strip()
+
+    cpsa4pp_canonicalized = False
+    if canonicalize and chosen_clean and rejected_clean:
+        chosen_canon, chosen_pp_ok = canonicalize_cpsa_scm(
+            chosen_clean,
+            preserve_header_banner=False,
+        )
+        rejected_canon, rejected_pp_ok = canonicalize_cpsa_scm(
+            rejected_clean,
+            preserve_header_banner=False,
+        )
+        if chosen_pp_ok and rejected_pp_ok:
+            chosen_clean = chosen_canon.strip()
+            rejected_clean = rejected_canon.strip()
+            cpsa4pp_canonicalized = True
+            hygiene_logger.debug(
+                "Canonicalized DPO .scm pair via cpsa4pp (protocol=%s, err_cat=%s)",
+                protocol_name or rfc_title or "unknown",
+                err_cat,
+            )
+        else:
+            hygiene_logger.debug(
+                "Retained raw formatting for DPO .scm pair (protocol=%s, err_cat=%s, chosen_pp_ok=%s, rejected_pp_ok=%s)",
+                protocol_name or rfc_title or "unknown",
+                err_cat,
+                chosen_pp_ok,
+                rejected_pp_ok,
+            )
 
     c_herald_final = _extract_herald_form(chosen_clean) if chosen_clean else None
     r_herald_final = _extract_herald_form(rejected_clean) if rejected_clean else None
@@ -1079,7 +1157,18 @@ def _normalize_dpo_scm_pair(
         "comment_delta_chars": comment_delta_chars,
         "code_diff_lines": code_diff_lines,
         "is_dh": is_dh,
+        "cpsa4pp_canonicalized": cpsa4pp_canonicalized,
     }
+    hygiene_logger.debug(
+        "Normalized DPO .scm pair (protocol=%s, err_cat=%s, herald_identical=%s, "
+        "comment_delta_chars=%d, code_diff_lines=%d, cpsa4pp_canonicalized=%s)",
+        protocol_name or rfc_title or "unknown",
+        err_cat,
+        herald_identical,
+        comment_delta_chars,
+        code_diff_lines,
+        cpsa4pp_canonicalized,
+    )
     return chosen_clean, rejected_clean, metrics
 
 
@@ -1407,16 +1496,15 @@ def _serialize_protocol_ast_json(
     for_dpo: bool = False,
 ) -> str:
     """Serializes a CPSAProtocolSpecification dict into compact, clean pretty-printed JSON
-    (`exclude_none=True, exclude_defaults=True`, keeping `message_algebra` and `send`/`recv`
-    `channel` explicit, stripping Stage-3 repair logs from `herald_comment` and role/skeleton
-    `comment` fields while preserving clean domain text untouched). When `for_dpo=True`, also
-    removes `herald_options` to eliminate snowball-option DPO shortcuts.
+    (`exclude_none=True, exclude_defaults=True`, keeping `message_algebra`, executable `herald_options`,
+    and `send`/`recv` `channel` explicit, stripping Stage-3 repair logs from `herald_comment` and
+    role/skeleton `comment` fields). When `for_dpo=True`, strips non-functional prose fields
+    (`comment`, `description`, `rfc_field`) symmetrically so DPO pairs never diverge on verbosity,
+    while ALWAYS keeping executable `herald_options` intact.
     """
     if not isinstance(ast_obj, dict) or not ast_obj:
         return ""
     work = _strip_repair_meta_comments_ast(ast_obj)
-    if for_dpo:
-        work.pop("herald_options", None)
     if "herald_comment" in work:
         cleaned_herald = _clean_herald_comment(
             work.get("herald_comment"),
@@ -1447,7 +1535,20 @@ def _serialize_protocol_ast_json(
     else:
         payload = _strip_empty_and_gatekeeper_fields(work, is_top_level=True)
     if for_dpo:
-        payload.pop("herald_options", None)
+        # Strip non-functional prose fields (`comment`, `description`, `rfc_field`) so DPO pairs
+        # have 0 prose/comment length delta while keeping `herald_comment` and `herald_options` intact.
+        def _strip_prose_keep_herald(node: Any) -> Any:
+            if isinstance(node, dict):
+                return {
+                    k: _strip_prose_keep_herald(v)
+                    for k, v in node.items()
+                    if k not in ("comment", "description", "rfc_field")
+                }
+            if isinstance(node, list):
+                return [_strip_prose_keep_herald(item) for item in node]
+            return node
+
+        payload = _strip_prose_keep_herald(payload)
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 

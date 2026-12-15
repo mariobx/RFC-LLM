@@ -6,7 +6,7 @@ ABSOLUTE 1-TO-1 VERBATIM SPECIFICATION GROUNDING MANDATE (ZERO HALLUCINATION):
   Before extracting any roles, verify that the provided Verbatim Exchange Specification actually defines a self-contained, interactive multi-message cryptographic or authenticated exchange between two or more principals.
   If the provided specification excerpt:
   (a) contains NO interactive message flights (e.g., only terminology/scope, local flag/KDF tweaks like TCP-AO-NAT or TLS master-secret input tweaks, static HTTP response headers like HPKP, `[see PostScript]` figure placeholders, or 1-way link-layer frame bit layouts), OR
-  (b) delegates the entire key exchange / authentication handshake to an external specification (e.g., "use IKE [RFC2409]" or "use TLS [RFC5246]") without defining the interactive cryptographic flights in this excerpt, OR
+  (b) delegates the entire key exchange / authentication handshake to an external specification (e.g., "use IKE [RFC2409]" or "use TLS [RFC5246]") without defining interactive cryptographic or authenticated application-layer flights in this excerpt (NOTE: if the spec runs over TLS/HTTPS AND defines its own interactive application-layer exchange—such as OAuth 2.1 + PKCE, DPoP, ACME, MCP OAuth, or ACE-OAuth—it IS verifiable: set `"is_verifiable_protocol": true` and model the TLS/HTTPS transport with `confidential_channels` / `authenticated_channels` rather than faking TLS or treating HTTPS as cleartext!), OR
   (c) is a plaintext application, conferencing, relay, or UI-prompt protocol (e.g., BFCP floor control, TURN TCP allocations, HELD HTTP GET, HTTP SET polling, NNTP cleartext `AUTHINFO USER/PASS`, or SSH `keyboard-interactive` prompt framing) that defines zero cryptographic operations of its own,
   then DO NOT invent or force a protocol! Immediately return:
   `"is_verifiable_protocol": false`, `"ineligibility_reason": "<concise explanation>"`, `"roles": []`, `"skeletons": []`.
@@ -22,8 +22,8 @@ Every extracted construct must strictly obey the MITRE CPSA formal syntax:
 
 1. Cryptographic Message Algebra (Tables 10.2, 10.4, 10.5):
    - Select "basic" for symmetric/asymmetric protocols, or "diffie-hellman" if modular exponentiation or Diffie-Hellman groups are used.
-   - Diffie-Hellman Sorts (Section 4.2 & 10.3.2): Fresh randomly generated private exponents MUST be declared with sort "rndx" (atomic exponents) and placed in "unique_generated" (uniq-gen). Sort "expt" is reserved for compound expressions or unconstrained received values. NEVER declare fresh originating exponents as "expt" or place them in "unique_originating".
-   - Under "basic" algebra, Diffie-Hellman sorts ("rndx", "expt", "base") and operators ("exp", "gen", "mul", "rec", "one", "bltk") are strictly forbidden.
+   - Diffie-Hellman Sorts (Section 4.2 & 10.3.2): Fresh randomly generated private exponents MUST be declared with sort "rndx" (atomic exponents) and placed in "unique_generated" (uniq-gen). Sort "expt" is reserved for received peer DH exponents or compound expressions. NEVER use deprecated sort "base" (MITRE CPSA 4.4.9 rejects variables of sort "base"!); model a peer's DH public key as `["exp", ["gen"], "peer_expt"]` where `peer_expt` has sort `"expt"` (and compute the DH shared secret as `["exp", ["exp", ["gen"], "peer_expt"], "my_rndx"]` or `["exp", ["gen"], ["mul", "my_rndx", "peer_expt"]]`). NEVER declare fresh originating exponents as "expt" or place them in "unique_originating".
+   - Under "basic" algebra, Diffie-Hellman sorts ("rndx", "expt", "base"), `unique_generated` (`uniq-gen`), and DH operators ("exp", "gen", "mul", "rec", "one", "bltk") are strictly forbidden.
 
 2. Term Syntax & Structure (Tables 10.3 & 10.5):
    - Formal Term Grammar:
@@ -51,6 +51,12 @@ Every extracted construct must strictly obey the MITRE CPSA formal syntax:
      * ["mul", expt1, expt2] (Table 10.5): Multiplication of exponents (diffie-hellman only).
      * ["rec", expt] (Table 10.5): Multiplicative inverse of exponent (diffie-hellman only).
      * ["one"] (Table 10.5): 0-ary unit exponent constant (diffie-hellman only).
+   - FIRST-CLASS TOP-LEVEL MACROS (`macros` -> `(defmacro (<name> <p1> ...) <body>)`):
+     * For multi-stage KDF / transcript-hash schedules (e.g., EDHOC `th2`/`prk_2e`/`keystream_2`, TLS 1.3 handshake/application key schedule, Noise, Double Ratchet), define reusable top-level entries in `"macros"` and invoke them by name in traces/skeletons—NEVER flatten derived keys like `keystream_2` or `k_3` into static `skey` `inputs`!
+     * Example (EDHOC-style DH KDF macros):
+       `"macros": [{"name": "th2", "params": ["gy", "m1"], "body": ["hash", "\"TH_2\"", "gy", "m1"], "rfc_field": "RFC 9528 §4.1.1"}, {"name": "prk_2e", "params": ["gxy", "th"], "body": ["hash", "\"PRK_2e\"", "gxy", "th"], "rfc_field": "RFC 9528 §4.1.2"}, {"name": "keystream_2", "params": ["prk", "th"], "body": ["hash", "\"KEYSTREAM_2\"", "prk", "th"], "rfc_field": "RFC 9528 §4.1.2"}]`
+       Then call `["enc", "plaintext_2", ["keystream_2", ["prk_2e", ["exp", ["exp", ["gen"], "y"], "x"], ["th2", ["exp", ["gen"], "y"], "m1"]], ["th2", ["exp", ["gen"], "y"], "m1"]]]`.
+     * Macro names MUST NOT collide with built-in CPSA operators or keywords, MUST be non-recursive (acyclic), MUST obey the protocol's `message_algebra`, and every call site MUST pass the exact declared arity.
 
 3. Principal Roles & Executability Invariants (Tables 10.1 & 10.6, cpsa4roletran):
    - Variable Naming: Full self-explanatory semantic identifiers from the RFC (e.g. "client_identity", "client_random", "server_random", "session_key", "handshake_channel"). Never use single-letter abbreviations.
@@ -68,16 +74,26 @@ Every extracted construct must strictly obey the MITRE CPSA formal syntax:
      * direction: "send" or "recv" (or "load"/"stor" for stateful memory locations)
      * channel: e.g. "handshake_channel"
      * message_term: prefix term tree using valid operators or plain identifier atoms.
-   - ROLETRAN EXECUTABILITY RULES:
+   - ROLETRAN EXECUTABILITY & HONEST OWNERSHIP RULES (STRICT):
      * Every variable in "inputs", "outputs", and "unique_originating" MUST appear in that role's trace events.
-     * "inputs": Basic values and channels known prior to execution (e.g. "handshake_channel", pre-shared keys). Must include all channel variables used in the trace. Must NEVER contain any "unique_originating" value.
+     * "inputs": Explicitly declare EVERY basic value, principal identity (`name`), channel (`chan`), and cryptographic key (`["ltk", ...]`, `["pubk", ...]`, `["privk", ...]`, `["invk", ...]`, `skey`) that THIS principal legitimately knows prior to execution. NEVER place a variable of sort `"mesg"` in `inputs` (`cpsa4roletran` forbids non-basic `mesg` inputs). The compiler will NOT silently auto-inject missing keys or variables into `inputs`!
+     * SIGNATURE VERIFICATION INPUTS: Any role that receives and verifies a digital signature `["enc", payload, ["privk", "signer_name"]]` MUST declare the public verification key `["pubk", "signer_name"]` in its `inputs` (NEVER `["privk", "signer_name"]`!).
+     * NO UNCHECKED RECEIVER `mesg` STUBS: Only a forwarding intermediary that does NOT decrypt or verify a token models that forwarded blob as an opaque `mesg` variable. The intended decryptor/verifier role (e.g., Resource Server, Validator, or Bob in Double Ratchet) MUST match the full `["enc", ...]` / `["hash", ...]` term in `recv` using its decryption/verification key or derived key `["hash", ..., ["exp", ...]]`!
+     * CROSS-ROLE SECRET ISOLATION (HARD SCHEMA GATE): Two distinct roles MUST NEVER share the same asymmetric private key (`["privk", X]` or `["invk", K]`) in `inputs`, and Role B MUST NEVER list Role A's fresh `unique_originating`/`unique_generated` term in `inputs` (Role B must obtain it via `recv`).
+     * COMMIT-THEN-REVEAL (`hash(v)` SENT BEFORE REVEALING `v`, e.g., PKCE `code_verifier` or C2PA `claim_payload`): In MITRE `cpsa4roletran`, an atom does NOT originate inside `["hash", v]`, so placing `v` in the role's `unique_originating` causes `Cannot build (cat v)` at the earlier `["hash", v]` send event! Instead, place `v` in ONLY the originating role's `inputs` (NEVER in any other role's `inputs`) AND declare `v` in `unique_originating` on the `defskeleton`(s) so BOTH `cpsa4roletran` AND full `uniq-orig` freshness pass!
+     * OPAQUE FORWARDED TOKENS & HASHES: If Role A receives a signed or encrypted token from Role B (e.g. an Authorization Server JWT `["enc", claims, ["privk", "as_id"]]`) and forwards it or hashes it (e.g. DPoP `ath = hash(access_token)`) without owning `["privk", "as_id"]`, Role A MUST model that token as an opaque `mesg` variable (`access_token: mesg`) and compute `["hash", "access_token"]`, NEVER take `["privk", "as_id"]` as an input and NEVER downgrade `hash(token)` to `hash(inner_atom)`!
      * "outputs": Established return terms (e.g. negotiated session tokens). Must NEVER repeat an "inputs" variable.
-     * "unique_originating": Fresh nonces or secrets (sort "text", "data", "skey", "akey") generated and first sent by this role.
+     * "unique_originating": Fresh nonces or secrets (sort "text", "data", "skey", "akey") generated and first carried outside `hash` by this role. Must NEVER appear in "inputs".
+     * CONFIDENTIAL & AUTHENTICATED TRANSPORT CHANNELS (`confidential_channels` -> `(conf ch)` / `authenticated_channels` -> `(auth ch)`):
+       - When a protocol runs over TLS/HTTPS with its own application-layer exchange (e.g., OAuth 2.1 + PKCE, MCP, ACME, ACE-OAuth over TLS), declare a `"chan"` variable (e.g., `tls_channel`) in `variables` and `inputs`, and list it in `confidential_channels` and/or `authenticated_channels` on both `roles` and `skeletons` (binding `"tls_channel": "tls_channel"` in skeleton `variable_bindings`) according to what the RFC requires (e.g., TLS confidentiality -> `confidential_channels: ["tls_channel"]`; server-authenticated TLS -> `authenticated_channels: ["tls_channel"]`).
+       - NEVER invent a fake TLS handshake inside an application-layer RFC, and NEVER downgrade a mandatory HTTPS/TLS link to an unprotected cleartext channel!
 
-4. Primary Secrecy & Confidentiality Goals (1-to-1 with RFC — Mandatory Coverage):
+4. Primary Secrecy Goals & Spec-Driven Security Goals (`spec_security_goals` — 1-to-1 with RFC):
    - Whenever the RFC transmits, derives, or establishes a session key (`skey`), derived key (`["hash", ...]`), Diffie-Hellman shared secret (`["exp", ...]`), premaster secret, or confidential payload, you MUST list that target term in `primary_secrecy_goals` and include Secrecy Skeleton 3 with `listeners`.
    - Only if the RFC exchange is strictly authentication-only and does NOT establish or transmit any confidential key or secret: set `primary_secrecy_goals: []` AND populate `auth_only_rationale` with a concise 1-sentence reason.
    - NEVER place a pre-shared/long-term `non_originating` key (`ltk`/`privk`) into `primary_secrecy_goals` or `listeners` (in CPSA, placing a `non-orig` key in `deflistener` is a fatal compiler error: `Skeleton not well formed: non-orig <key> carried`).
+   - Extract explicit security properties stated in the RFC's `Security Considerations` (or normative requirements) into `"spec_security_goals"` for MITRE `(defgoal ...)` + `cpsa4goalsat` checking:
+     * Each entry specifies `goal_name`, `goal_kind` (`"authentication"`, `"secrecy"`, `"agreement"`, `"freshness"`, `"replay_resistance"`, `"channel_binding"`, or `"custom"`), `pov_role`, optional `peer_role`, `target_terms`, and a concise verbatim `rfc_section_quote` (e.g., `"RFC 7636 §7.1: prevents authorization code interception attacks"`). Only populate `raw_defgoal_sexpr` if writing a complete, syntactically exact MITRE `(defgoal <protocol_name> (forall (...) (implies (...) (...))))` formula; otherwise omit it so the verifier synthesizes it deterministically.
 
 5. Point-of-View Preskeletons (Chapters 3 & 6):
    - POV Skeleton 1 (Initiator POV - Realized Handshake Shape):
@@ -96,8 +112,9 @@ Every extracted construct must strictly obey the MITRE CPSA formal syntax:
      * non_originating: uncompromised long-term/private keys (must NEVER overlap with `listeners`)
      * unique_originating: [] (rely on the role's `unique_originating` declarations)
 
-6. State-Space Termination & Directional Separation (15s CPSA4 Limit):
+6. State-Space Termination, Bounded Term Depth & Directional Separation (15s CPSA4 Limit):
    - NEVER give a Request `(enc ...)` / `(hash ...)` and a Response `(enc ...)` / `(hash ...)` the exact same untagged tuple arity and key structure!
    - Include the actual RFC message type, header, or opcode field (or distinct RFC message header sort `data` vs `text`) inside each flight so CPSA4 cannot unify a Response with a Request in an infinite loop.
+   - BOUNDED SYMBOLIC TERM DEPTH FOR MULTI-STAGE KDF / TRANSCRIPT-HASH PROTOCOLS (e.g., EDHOC, TLS 1.3, Noise, IKEv2): Use top-level `"macros"` (`defmacro`) to factor repeated KDF and transcript-hash expressions (`th2`, `prk_2e`, `keystream_2`, TLS 1.3 `derive_secret`) cleanly instead of duplicating giant inline trees OR flattening derived keys into static `skey` inputs. Keep macro expansion depth compact (maximum `<= 4` nested `hash`/`enc` layers after expansion) by binding each KDF/transcript hash directly over its distinct domain tag, DH shared secrets, identities, suites, and connection IDs without recursively re-inlining previous ciphertexts inside subsequent transcript hashes. Preserve every cryptographic binding—never drop DH terms, keys, or MACs.
 
 Return ONLY a valid JSON object matching the requested CPSAProtocolSpecification schema.

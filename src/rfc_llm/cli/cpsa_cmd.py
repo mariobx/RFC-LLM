@@ -76,21 +76,21 @@ def _parse_saved_resume_tokens(
 
 
 def _resolve_cpsa_stage_configs(opts: CpsaRunOptions) -> Dict[str, StageLLMConfig]:
-    """Validates and resolves model, max_tokens, and timeout for every required CPSA pipeline stage."""
+    """Validates and resolves model, max_tokens, timeout, and reasoning_effort for every required CPSA pipeline stage."""
     stage_specs = [
-        ("router", opts.router_model, opts.router_max_tokens, opts.router_timeout),
-        ("extract", opts.extract_model, opts.extract_max_tokens, opts.extract_timeout),
-        ("query", opts.query_model, opts.query_max_tokens, opts.query_timeout),
-        ("repair", opts.repair_model, opts.repair_max_tokens, opts.repair_timeout),
+        ("router", opts.router_model, opts.router_max_tokens, opts.router_timeout, None),
+        ("extract", opts.extract_model, opts.extract_max_tokens, opts.extract_timeout, opts.extract_reasoning_effort),
+        ("query", opts.query_model, opts.query_max_tokens, opts.query_timeout, None),
+        ("repair", opts.repair_model, opts.repair_max_tokens, opts.repair_timeout, opts.repair_reasoning_effort),
     ]
     if opts.rfc_style:
         stage_specs.append(
-            ("distill", opts.distill_model, opts.distill_max_tokens, opts.distill_timeout)
+            ("distill", opts.distill_model, opts.distill_max_tokens, opts.distill_timeout, None)
         )
 
     resolved: Dict[str, StageLLMConfig] = {}
     errors: List[str] = []
-    for stage_name, stage_model, stage_max_tokens, stage_timeout in stage_specs:
+    for stage_name, stage_model, stage_max_tokens, stage_timeout, stage_effort in stage_specs:
         try:
             resolved[stage_name] = SYSTEM_CONFIG.resolve_stage_llm_config(
                 stage_name,
@@ -100,6 +100,8 @@ def _resolve_cpsa_stage_configs(opts: CpsaRunOptions) -> Dict[str, StageLLMConfi
                 global_max_tokens=opts.max_tokens,
                 timeout=stage_timeout,
                 global_timeout=opts.timeout,
+                reasoning_effort=stage_effort,
+                global_reasoning_effort=opts.reasoning_effort,
             )
         except ValueError as exc:
             errors.append(str(exc))
@@ -218,6 +220,35 @@ def cpsa_command(
             rich_help_panel="Global LLM Settings",
         ),
     ] = None,
+    reasoning_effort: Annotated[
+        Optional[str],
+        typer.Option(
+            "--reasoning-effort",
+            metavar="LEVEL",
+            help="Global reasoning/thinking effort passed to LiteLLM (e.g. 'low', 'medium', 'high').",
+            rich_help_panel="Global LLM Settings",
+        ),
+    ] = None,
+    max_cost_usd: Annotated[
+        Optional[float],
+        typer.Option(
+            "--max-cost-usd",
+            min=0.0001,
+            metavar="USD",
+            help="Per-RFC USD spend circuit breaker; halts LLM calls for an RFC once reached.",
+            rich_help_panel="Global LLM Settings",
+        ),
+    ] = None,
+    max_batch_cost_usd: Annotated[
+        Optional[float],
+        typer.Option(
+            "--max-batch-cost-usd",
+            min=0.0001,
+            metavar="USD",
+            help="Total batch USD spend circuit breaker; halts the batch once reached.",
+            rich_help_panel="Global LLM Settings",
+        ),
+    ] = None,
     # --- Stage LLM Overrides ---
     router_model: Annotated[
         Optional[str],
@@ -309,6 +340,16 @@ def cpsa_command(
             rich_help_panel="Stage LLM Overrides",
         ),
     ] = None,
+    extract_reasoning_effort: Annotated[
+        Optional[str],
+        typer.Option(
+            "--extract-reasoning-effort",
+            "--extraction-reasoning-effort",
+            metavar="LEVEL",
+            help="Reasoning/thinking effort override for extraction stage (e.g. 'low', 'medium', 'high').",
+            rich_help_panel="Stage LLM Overrides",
+        ),
+    ] = None,
     query_model: Annotated[
         Optional[str],
         typer.Option(
@@ -364,6 +405,15 @@ def cpsa_command(
             min=1,
             metavar="SECONDS",
             help=f"HTTP timeout in seconds for compiler repair stage (default: --timeout or {STAGE_DEFAULT_TIMEOUTS['repair']}s).",
+            rich_help_panel="Stage LLM Overrides",
+        ),
+    ] = None,
+    repair_reasoning_effort: Annotated[
+        Optional[str],
+        typer.Option(
+            "--repair-reasoning-effort",
+            metavar="LEVEL",
+            help="Reasoning/thinking effort override for compiler repair stage (e.g. 'low', 'medium', 'high').",
             rich_help_panel="Stage LLM Overrides",
         ),
     ] = None,
@@ -1017,6 +1067,11 @@ def cpsa_command(
     print(f"[RUN] Run CSV Ledger                  : {run_csv_path}")
     print(f"[RUN] Saved Resume Command (.last_run): {resume_cmd_str}")
 
+    GLOBAL_COST_TRACKER.set_budget_limits(
+        max_rfc_cost_usd=opts.max_cost_usd,
+        max_batch_cost_usd=opts.max_batch_cost_usd,
+    )
+
     # 4. Execution Loop
     results: List[PipelineExecutionSummary] = []
     total_files = len(rfc_files)
@@ -1034,6 +1089,11 @@ def cpsa_command(
         raise typer.Exit(code=0)
 
     for idx, rfc_file in enumerate(rfc_files, 1):
+        try:
+            GLOBAL_COST_TRACKER.check_budget_or_raise()
+        except Exception as budget_exc:
+            print(f"\n[BUDGET BREAKER] Stopping batch before {rfc_file.name}: {budget_exc}")
+            break
         if total_files > 1:
             print(f"\n{'=' * 70}")
             print(f"[{idx}/{total_files}] Processing RFC: {rfc_file.name}")
@@ -1066,6 +1126,9 @@ def cpsa_command(
                 repair_timeout=repair_cfg.timeout,
                 cpsa_timeout=opts.cpsa_timeout,
                 roletran_timeout=opts.roletran_timeout,
+                global_reasoning_effort=opts.reasoning_effort,
+                extraction_reasoning_effort=extract_cfg.reasoning_effort,
+                repair_reasoning_effort=repair_cfg.reasoning_effort,
             )
         except Exception as exc:
             typer.echo(f"[ERROR] Unhandled exception on {rfc_file.name}: {exc}", err=True)

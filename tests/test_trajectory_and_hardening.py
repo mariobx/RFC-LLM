@@ -820,11 +820,16 @@ def test_cpsa_toolchain_preflight_verification(monkeypatch, tmp_path: Path):
     """Verify `SYSTEM_CONFIG.verify_cpsa_toolchain` detects missing CPSA binaries."""
     import shutil
 
-    # Normally all binaries exist on this machine
-    assert SYSTEM_CONFIG.verify_cpsa_toolchain() == []
+    # Normally all binaries exist on local dev machines with CPSA installed
+    if SYSTEM_CONFIG.CPSA4_BIN.exists() and SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
+        assert SYSTEM_CONFIG.verify_cpsa_toolchain() == []
 
-    # Simulate missing cpsa4json binary and not on PATH
+    # Simulate missing cpsa4json binary and not on PATH (all other binaries mocked present)
     monkeypatch.setattr(SYSTEM_CONFIG, "CPSA4JSON_BIN", tmp_path / "nonexistent_cpsa4json")
+    monkeypatch.setattr(SYSTEM_CONFIG, "CPSA4_BIN", tmp_path / "nonexistent_cpsa4")
+    monkeypatch.setattr(SYSTEM_CONFIG, "CPSA4ROLETRAN_BIN", tmp_path / "nonexistent_cpsa4roletran")
+    monkeypatch.setattr(SYSTEM_CONFIG, "CPSA4SHAPES_BIN", tmp_path / "nonexistent_cpsa4shapes")
+    monkeypatch.setattr(SYSTEM_CONFIG, "CPSA4INIT_BIN", tmp_path / "nonexistent_cpsa4init")
     monkeypatch.setattr(shutil, "which", lambda name: None if name == "cpsa4json" else f"/usr/bin/{name}")
     missing = SYSTEM_CONFIG.verify_cpsa_toolchain()
     assert len(missing) == 1
@@ -832,68 +837,79 @@ def test_cpsa_toolchain_preflight_verification(monkeypatch, tmp_path: Path):
 
 
 def test_deterministic_ast_prenormalizer_quotes_tags_infers_names_and_inputs(tmp_path: Path):
-    """Verify integer constants, undeclared string tags, implied ltk/pubk names, and roletran inputs auto-normalize."""
+    """Verify integer constants, undeclared string tags, and implied ltk/pubk names normalize while missing keys are NOT silently auto-injected into inputs."""
     from rfc_llm.code_generation.cpsa_scheme_emitter import emit_cpsa_scheme
     from rfc_llm.verification_engine.roletran_executability_gate import verify_role_executability
 
-    spec = CPSAProtocolSpecification(
-        protocol_name="sake_like_proto",
-        message_algebra="basic",
-        roles=[
-            CPSAProtocolRole(
-                role_name="Server",
-                variables=[
-                    CPSAVariableDeclaration(name="ch", sort=CPSASortEnum.CHAN),
-                    CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
-                    CPSAVariableDeclaration(name="rand_p", sort=CPSASortEnum.DATA),
-                ],
-                trace=[
-                    CPSATraceEvent(
-                        direction="send",
-                        channel="ch",
-                        # 1 is an integer constant, "SAKE_CHALLENGE" is an undeclared tag,
-                        # and server_id / peer_id are implied 'name' variables from ltk
-                        message_term=["cat", 1, "SAKE_CHALLENGE", "rand_s"],
-                    ),
-                    CPSATraceEvent(
-                        direction="recv",
-                        channel="ch",
-                        message_term=[
-                            "cat",
-                            2,
-                            "SAKE_CONFIRM",
-                            "rand_p",
-                            ["hash", 2, "rand_s", "rand_p", ["ltk", "server_id", "peer_id"]],
-                        ],
-                    ),
-                ],
-                unique_originating=["rand_s"],
-                inputs=["ch"],
-            )
-        ],
-        skeletons=[
-            CPSAPreskeleton(
-                protocol_name="sake_like_proto",
-                variables=[
-                    CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
-                ],
-                strands=[
-                    CPSAStrandInstance(role_name="Server", variable_bindings={"rand_s": "rand_s"}),
-                ],
-                non_originating=[["ltk", "server_id", "peer_id"]],
-            )
-        ],
-    )
+    def _build_spec(role_inputs):
+        return CPSAProtocolSpecification(
+            protocol_name="sake_like_proto",
+            message_algebra="basic",
+            roles=[
+                CPSAProtocolRole(
+                    role_name="Server",
+                    variables=[
+                        CPSAVariableDeclaration(name="ch", sort=CPSASortEnum.CHAN),
+                        CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
+                        CPSAVariableDeclaration(name="rand_p", sort=CPSASortEnum.DATA),
+                    ],
+                    trace=[
+                        CPSATraceEvent(
+                            direction="send",
+                            channel="ch",
+                            # 1 is an integer constant, "SAKE_CHALLENGE" is an undeclared tag,
+                            # and server_id / peer_id are implied 'name' variables from ltk
+                            message_term=["cat", 1, "SAKE_CHALLENGE", "rand_s"],
+                        ),
+                        CPSATraceEvent(
+                            direction="recv",
+                            channel="ch",
+                            message_term=[
+                                "cat",
+                                2,
+                                "SAKE_CONFIRM",
+                                "rand_p",
+                                ["hash", 2, "rand_s", "rand_p", ["ltk", "server_id", "peer_id"]],
+                            ],
+                        ),
+                    ],
+                    unique_originating=["rand_s"],
+                    inputs=role_inputs,
+                )
+            ],
+            skeletons=[
+                CPSAPreskeleton(
+                    protocol_name="sake_like_proto",
+                    variables=[
+                        CPSAVariableDeclaration(name="rand_s", sort=CPSASortEnum.DATA),
+                    ],
+                    strands=[
+                        CPSAStrandInstance(role_name="Server", variable_bindings={"rand_s": "rand_s"}),
+                    ],
+                    non_originating=[["ltk", "server_id", "peer_id"]],
+                )
+            ],
+        )
 
-    scm_path = emit_cpsa_scheme(spec, tmp_path)
+    # 1. Omitting (ltk server_id peer_id) from inputs MUST NOT silently auto-inject the secret key
+    missing_key_scm = emit_cpsa_scheme(_build_spec(["ch"]), tmp_path / "missing_key")
+    missing_key_text = missing_key_scm.read_text(encoding="utf-8")
+    assert "(inputs ch)" in missing_key_text
+    if SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
+        assert not verify_role_executability(missing_key_scm).is_executable
+
+    # 2. Explicitly declaring (ltk server_id peer_id) in inputs passes roletran cleanly
+    spec = _build_spec(["ch", ["ltk", "server_id", "peer_id"]])
+    scm_path = emit_cpsa_scheme(spec, tmp_path / "explicit_key")
     scm_text = scm_path.read_text(encoding="utf-8")
     assert '"1"' in scm_text
     assert '"SAKE_CHALLENGE"' in scm_text
     assert "server_id peer_id name" in scm_text
-    assert "(ltk server_id peer_id)" in scm_text
+    assert "(inputs ch (ltk server_id peer_id))" in scm_text
 
-    rt_res = verify_role_executability(scm_path)
-    assert rt_res.is_executable, f"Expected roletran PASS, got: {rt_res.raw_stderr}"
+    if SYSTEM_CONFIG.CPSA4ROLETRAN_BIN.exists():
+        rt_res = verify_role_executability(scm_path)
+        assert rt_res.is_executable, f"Expected roletran PASS, got: {rt_res.raw_stderr}"
 
 
 def test_compute_ast_hash_ignores_role_comment_and_descriptions():
@@ -1082,7 +1098,8 @@ def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
         compute_security_findings,
     )
 
-    # Case 1: High-confidence flaw (non-orig declared + multi-strand leak) -> HIGH_CONFIDENCE_FLAW & capped SILVER
+    # Case 1: High-confidence flaw (non-orig declared + multi-strand leak) -> HIGH_CONFIDENCE_FLAW,
+    # genuine protocol vulnerability does NOT penalize modeling quality_tier (remains GOLD with 0 modeling_defects!)
     hi_txt = tmp_path / "hi_leak_shapes.txt"
     hi_txt.write_text(
         "(defskeleton proto (vars (a b name)) (defstrand init 2 (a a) (b b)) (label 0))\n"
@@ -1102,9 +1119,10 @@ def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
     assert d0["leak_shape_labels"] == [3]
     assert any("High Confidence" in s for s in hi_sec["plain_english_summary"])
     hi_qa = compute_quality_assessment(True, hi_sa, 0, 0, security_findings=hi_sec)
-    assert hi_qa["quality_tier"] == "SILVER"
+    assert hi_qa["quality_tier"] == "GOLD"
+    assert hi_qa["modeling_defects"] == []
 
-    # Case 2: Low-confidence leak (no non-orig / no conf declared) -> LOW_CONFIDENCE_MODEL_OMISSION
+    # Case 2: Low-confidence leak (no non-orig / no conf declared) -> LOW_CONFIDENCE_MODEL_OMISSION & blocks GOLD
     lo_txt = tmp_path / "lo_leak_shapes.txt"
     lo_txt.write_text(
         "(defskeleton proto (vars (a b name)) (defstrand init 1) (label 0))\n"
@@ -1116,6 +1134,9 @@ def test_secrecy_proof_triage_and_auth_only_rationale(tmp_path: Path):
     lo_sec = compute_security_findings(lo_sa)
     assert lo_sec["secrecy_proof_details"][0]["confidence"] == "LOW_CONFIDENCE_MODEL_OMISSION"
     assert any("Low Confidence" in s for s in lo_sec["plain_english_summary"])
+    lo_qa = compute_quality_assessment(True, lo_sa, 0, 0, security_findings=lo_sec)
+    assert lo_qa["quality_tier"] != "GOLD"
+    assert "LOW_CONFIDENCE_LISTENER_OMISSION" in lo_qa["modeling_defects"]
 
     # Case 3: Authentication-only rationale without listener -> AUTH_ONLY_NO_SECRET
     auth_txt = tmp_path / "auth_only_shapes.txt"

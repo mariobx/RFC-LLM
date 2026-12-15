@@ -26,7 +26,7 @@ from rfc_llm.prompt_loader import (
     load_prompt,
     parse_llm_json,
 )
-from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG, complete_llm_request, step_down_reasoning_effort
 
 logger = get_pipeline_logger("protocol_extractor")
 
@@ -44,6 +44,7 @@ def extract_protocol_specification(
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
     correction_model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> CPSAProtocolSpecification:
     """Extracts a validated CPSAProtocolSpecification from verbatim RFC text."""
     global LAST_EXTRACTION_METADATA
@@ -56,10 +57,16 @@ def extract_protocol_specification(
         model=model,
         max_tokens=max_tokens,
         timeout=timeout,
+        reasoning_effort=reasoning_effort,
     )
     model_name = cfg.model
     sampling_temp = cfg.temperature
-    logger.info("Extracting CPSAProtocolSpecification for '%s' using %s", protocol_name, model_name)
+    logger.info(
+        "Extracting CPSAProtocolSpecification for '%s' using %s%s",
+        protocol_name,
+        model_name,
+        f" (reasoning_effort={cfg.reasoning_effort})" if cfg.reasoning_effort else "",
+    )
 
     principals_hint = f"Expected Principals: {', '.join(principals)}" if principals else ""
 
@@ -80,6 +87,7 @@ def extract_protocol_specification(
     )
 
     response = None
+    active_effort = cfg.reasoning_effort
     for retry_idx in range(3):
         effective_temp = (
             max(0.5, sampling_temp or 0.0)
@@ -91,19 +99,35 @@ def extract_protocol_specification(
             temperature=effective_temp,
             max_tokens=cfg.max_tokens,
             json_mode=True,
+            reasoning_effort=active_effort,
         )
         try:
-            response = litellm.completion(
-                **llm_kwargs,
+            response = complete_llm_request(
+                llm_kwargs,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
                 timeout=cfg.timeout,
                 num_retries=0,
+                completion_fn=litellm.completion,
+                stage="extract",
             )
             from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
             GLOBAL_COST_TRACKER.record_llm_call(response, role="extraction", model_name=model_name, stage=2)
+            raw_probe = (response.choices[0].message.content or "").strip() if getattr(response, "choices", None) else ""
+            if (not raw_probe or raw_probe == "{}") and retry_idx < 2:
+                next_effort = step_down_reasoning_effort(active_effort)
+                logger.warning(
+                    "Extraction attempt %d returned thinking-starved empty JSON (%r) at effort=%s; "
+                    "stepping down to effort=%s and retrying...",
+                    retry_idx + 1,
+                    raw_probe,
+                    active_effort,
+                    next_effort,
+                )
+                active_effort = next_effort
+                continue
             break
         except Exception as exc:
             err_msg = str(exc)
@@ -154,30 +178,69 @@ def extract_protocol_specification(
         else:
             correction_prompt = f"{correction_template}\n\nValidation Errors:\n{validation_error}"
 
+        corr_effort = step_down_reasoning_effort(active_effort) if (not parsed_data) else active_effort
         corr_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
             "extract",
             model=correction_model or model_name,
             max_tokens=cfg.max_tokens,
             timeout=cfg.timeout,
+            reasoning_effort=corr_effort,
         )
         corr_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
             corr_cfg.model,
             temperature=corr_cfg.temperature,
             max_tokens=corr_cfg.max_tokens,
             json_mode=True,
+            reasoning_effort=corr_cfg.reasoning_effort,
         )
 
         try:
-            correction_response = litellm.completion(
-                **corr_kwargs,
-                messages=[
+            finish_reason = (
+                getattr(response.choices[0], "finish_reason", None)
+                if getattr(response, "choices", None)
+                else None
+            )
+            oversized_or_truncated = (
+                finish_reason == "length"
+                or (not parsed_data and len(raw_content or "") > 20000)
+                or len(raw_content or "") > 45000
+            )
+            if oversized_or_truncated:
+                logger.warning(
+                    "Stage 2 previous response was oversized/truncated (len=%d, finish_reason=%s); "
+                    "running clean compact regeneration without echoing broken nested JSON.",
+                    len(raw_content or ""),
+                    finish_reason,
+                )
+                compact_recovery_prompt = (
+                    f"{correction_prompt}\n\n"
+                    "CRITICAL RECOVERY INSTRUCTION: Your previous JSON response exceeded safe length / "
+                    "corrupted deeply nested brackets (exponential KDF/transcript-hash re-inlining). "
+                    "Regenerate the ENTIRE CPSAProtocolSpecification JSON cleanly from scratch, keeping "
+                    "every `message_term` compact (maximum <= 4 nested `hash`/`enc` layers, without "
+                    "re-inlining previous ciphertexts inside later transcript hashes) while preserving "
+                    "100% of the RFC's cryptographic bindings, DH exponents, keys, and roles."
+                )
+                corr_messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "user", "content": compact_recovery_prompt},
+                ]
+            else:
+                corr_messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                     {"role": "assistant", "content": raw_content},
                     {"role": "user", "content": correction_prompt},
-                ],
+                ]
+
+            correction_response = complete_llm_request(
+                corr_kwargs,
+                messages=corr_messages,
                 timeout=corr_cfg.timeout,
                 num_retries=0,
+                completion_fn=litellm.completion,
+                stage="extract",
             )
             from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
             GLOBAL_COST_TRACKER.record_llm_call(correction_response, role="extraction", model_name=corr_cfg.model, stage=2)
@@ -218,16 +281,18 @@ def extract_protocol_specification(
             model=correction_model or model_name,
             max_tokens=cfg.max_tokens,
             timeout=cfg.timeout,
+            reasoning_effort=cfg.reasoning_effort,
         )
         corr_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
             corr_cfg.model,
             temperature=corr_cfg.temperature,
             max_tokens=corr_cfg.max_tokens,
             json_mode=True,
+            reasoning_effort=corr_cfg.reasoning_effort,
         )
         try:
-            correction_response = litellm.completion(
-                **corr_kwargs,
+            correction_response = complete_llm_request(
+                corr_kwargs,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -236,6 +301,8 @@ def extract_protocol_specification(
                 ],
                 timeout=corr_cfg.timeout,
                 num_retries=0,
+                completion_fn=litellm.completion,
+                stage="extract",
             )
             from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
             GLOBAL_COST_TRACKER.record_llm_call(correction_response, role="extraction", model_name=corr_cfg.model, stage=2)
@@ -284,16 +351,18 @@ def extract_protocol_specification(
             model=correction_model or model_name,
             max_tokens=cfg.max_tokens,
             timeout=cfg.timeout,
+            reasoning_effort=cfg.reasoning_effort,
         )
         corr_kwargs = SYSTEM_CONFIG.get_llm_kwargs(
             corr_cfg.model,
             temperature=corr_cfg.temperature,
             max_tokens=corr_cfg.max_tokens,
             json_mode=True,
+            reasoning_effort=corr_cfg.reasoning_effort,
         )
         try:
-            correction_response = litellm.completion(
-                **corr_kwargs,
+            correction_response = complete_llm_request(
+                corr_kwargs,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -302,6 +371,8 @@ def extract_protocol_specification(
                 ],
                 timeout=corr_cfg.timeout,
                 num_retries=0,
+                completion_fn=litellm.completion,
+                stage="extract",
             )
             from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
             GLOBAL_COST_TRACKER.record_llm_call(correction_response, role="extraction", model_name=corr_cfg.model, stage=2)

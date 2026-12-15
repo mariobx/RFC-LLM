@@ -5,7 +5,7 @@ Defines variable declarations (`CPSAVariableDeclaration`), trace events
 deterministic `cpsa4roletran` input synthesis and Equation 10.1 enforcement.
 """
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -16,7 +16,6 @@ from rfc_llm.intermediate_representation.algebraic_sorts import (
 )
 from rfc_llm.intermediate_representation.cpsa_grammar import (
     CPSA_ALL_OPERATORS,
-    CPSA_KEY_CONSTRUCTOR_OPERATORS,
     CPSATraceAction,
 )
 from rfc_llm.intermediate_representation.term_normalizer import (
@@ -24,7 +23,6 @@ from rfc_llm.intermediate_representation.term_normalizer import (
     _FORBIDDEN_IN_EVENT,
     _FORBIDDEN_IN_ROLE,
     _collect_implied_variable_sorts,
-    _invert_cpsa_key,
     _is_quoted_tag_literal,
     _is_valid_roletran_input_term,
     _validate_no_mesg_encryption_key,
@@ -33,6 +31,9 @@ from rfc_llm.intermediate_representation.term_normalizer import (
     sanitize_cpsa_comment_string,
     sanitize_cpsa_symbol,
 )
+from rfc_llm.logging_config import get_pipeline_logger
+
+logger = get_pipeline_logger("ir_roles")
 
 __all__ = [
     "CPSAVariableDeclaration",
@@ -44,26 +45,26 @@ __all__ = [
 class CPSAVariableDeclaration(BaseModel):
     """Declaration of a typed variable in a role or skeleton (Tables 10.2 & 10.4)."""
 
-    name: str = Field(..., description="Semantic alphanumeric identifier (e.g. client_random, server_identity)")
-    sort: CPSASortEnum = Field(..., description="Declared CPSA message algebra sort")
-    description: Optional[str] = Field(
-        default=None,
-        description="Detailed explanation of what this variable represents in the RFC",
-    )
-    rfc_field: Optional[str] = Field(
-        default=None,
-        description="Exact RFC field name or section mapping (e.g. ClientHello.random)",
-    )
+    name: str = Field(..., description="Semantic identifier (e.g. client_random)")
+    sort: CPSASortEnum = Field(..., description="CPSA message algebra sort")
+    description: Optional[str] = Field(default=None, description="RFC variable semantics")
+    rfc_field: Optional[str] = Field(default=None, description="RFC field/section name")
 
     @field_validator("sort")
     @classmethod
     def validate_variable_sort_scope(cls, sort_val: CPSASortEnum) -> CPSASortEnum:
-        """Forbids first-order logic sorts (strd, indx, fact) in role/skeleton (vars ...) declarations."""
+        """Forbids first-order logic sorts (strd, indx, fact) and deprecated DH sort `base` in role/skeleton `(vars ...)`."""
         if sort_val.value in CPSA_LOGIC_ONLY_SORTS:
             raise ValueError(
                 f"Sort '{sort_val.value}' is a first-order logic sort (Table 7.1) restricted to defrule/defgoal "
                 f"quantifiers and is forbidden in role or skeleton (vars ...) declarations (Tables 10.2 & 10.4). "
-                f"Valid variable sorts: {sorted(list(CPSA_ALL_VARIABLE_SORTS))}"
+                f"Valid variable sorts: {sorted(list(CPSA_ALL_VARIABLE_SORTS - {'base'}))}"
+            )
+        if sort_val == CPSASortEnum.BASE:
+            raise ValueError(
+                "Sort 'base' is deprecated and rejected by MITRE CPSA 4.4.9 (`mkVar: Variables of sort base are now deprecated`). "
+                "Model a peer's Diffie-Hellman public key by declaring an exponent variable of sort 'expt' (or 'rndx' if fresh) "
+                "and writing ['exp', ['gen'], '<expt_var>'] in the trace instead."
             )
         return sort_val
 
@@ -74,17 +75,11 @@ class CPSAVariableDeclaration(BaseModel):
 class CPSATraceEvent(BaseModel):
     """A directional communication or state event over an optional channel or location (Table 10.1)."""
 
-    direction: CPSATraceAction = Field(..., description="Trace event action: send, recv, load, stor")
-    channel: Optional[str] = Field(default="ch", description="Channel variable identifier for send/recv")
-    location: Optional[str] = Field(default=None, description="Memory location variable for stateful load/stor events")
-    message_term: CPSATerm = Field(
-        ...,
-        description="Term payload: atom string, integer, or nested operator tree conforming strictly to CPSA 4.4.9 grammar",
-    )
-    description: Optional[str] = Field(
-        default=None,
-        description="Semantic description of the message event (e.g. Client sends ClientHello)",
-    )
+    direction: CPSATraceAction = Field(..., description="Event action: send, recv, load, stor")
+    channel: Optional[str] = Field(default="ch", description="Channel variable for send/recv")
+    location: Optional[str] = Field(default=None, description="Memory location for load/stor")
+    message_term: CPSATerm = Field(..., description="CPSA term payload")
+    description: Optional[str] = Field(default=None, description="Event summary")
 
     @model_validator(mode="before")
     @classmethod
@@ -115,53 +110,20 @@ class CPSATraceEvent(BaseModel):
 class CPSAProtocolRole(BaseModel):
     """Specification of a principal's behavior in a protocol (defrole, Tables 10.1 & 10.6)."""
 
-    role_name: str = Field(..., description="Identifier for the participant role")
-    description: Optional[str] = Field(
-        default=None,
-        description="Detailed explanation of the principal's role in the protocol",
-    )
-    variables: List[CPSAVariableDeclaration] = Field(..., description="Variables declared within the role scope")
-    trace: List[CPSATraceEvent] = Field(..., description="Ordered sequence of message events")
-    inputs: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Input parameters required for execution (channels, pre-shared keys, initial parameters)",
-    )
-    outputs: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Return parameters yielded upon successful execution",
-    )
-    unique_originating: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Terms originating uniquely in this role (uniq-orig)",
-    )
-    unique_generated: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Terms generated uniquely in this role (uniq-gen)",
-    )
-    non_originating: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Keys assumed never compromised/originating in this role (non-orig)",
-    )
-    pen_non_originating: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Penetrator non-originating terms (pen-non-orig)",
-    )
-    confidential_channels: List[str] = Field(
-        default_factory=list,
-        description="Channels declared confidential (conf)",
-    )
-    authenticated_channels: List[str] = Field(
-        default_factory=list,
-        description="Channels declared authenticated (auth)",
-    )
-    gen_st: List[CPSATerm] = Field(
-        default_factory=list,
-        description="Stored state values with authenticity property (gen-st, Table 10.6)",
-    )
-    facts: List[List[Any]] = Field(
-        default_factory=list,
-        description="User-defined logical facts asserted by this role",
-    )
+    role_name: str = Field(..., description="Participant role name")
+    description: Optional[str] = Field(default=None, description="Role description")
+    variables: List[CPSAVariableDeclaration] = Field(..., description="Role-scoped variables")
+    trace: List[CPSATraceEvent] = Field(..., description="Ordered trace events")
+    inputs: List[CPSATerm] = Field(default_factory=list, description="Initial inputs (channels, keys, params)")
+    outputs: List[CPSATerm] = Field(default_factory=list, description="Return parameters")
+    unique_originating: List[CPSATerm] = Field(default_factory=list, description="Uniquely originating terms (uniq-orig)")
+    unique_generated: List[CPSATerm] = Field(default_factory=list, description="Uniquely generated DH exponents (uniq-gen)")
+    non_originating: List[CPSATerm] = Field(default_factory=list, description="Uncompromised keys (non-orig)")
+    pen_non_originating: List[CPSATerm] = Field(default_factory=list, description="Penetrator non-originating terms (pen-non-orig)")
+    confidential_channels: List[str] = Field(default_factory=list, description="Confidential channel vars (`(conf ch ...)`, e.g. TLS)")
+    authenticated_channels: List[str] = Field(default_factory=list, description="Authenticated channel vars (`(auth ch ...)`, e.g. server-auth TLS)")
+    gen_st: List[CPSATerm] = Field(default_factory=list, description="Authentic state terms (gen-st)")
+    facts: List[List[Any]] = Field(default_factory=list, description="Role facts")
     comment: Optional[str] = None
 
     @model_validator(mode="before")
@@ -187,9 +149,91 @@ class CPSAProtocolRole(BaseModel):
                     mesg_vars,
                     f"role[{self.role_name}].trace[{idx}]",
                 )
+            mesg_sanitized = mesg_vars | {sanitize_cpsa_symbol(v) for v in mesg_vars}
+            for raw_in in self.inputs:
+                if isinstance(raw_in, str) and (raw_in in mesg_sanitized or sanitize_cpsa_symbol(raw_in) in mesg_sanitized):
+                    raise ValueError(
+                        f"Variable '{raw_in}' in role '{self.role_name}'.inputs has sort 'mesg', which is forbidden "
+                        "by MITRE `cpsa4roletran` (`Input is not a basic value or a channel`). Declare initial input "
+                        "parameters with sort 'data' or 'text', or bind opaque forwarded 'mesg' terms via a trace `recv` event."
+                    )
+
+        # Validate confidential_channels (`conf`) and authenticated_channels (`auth`)
+        if self.confidential_channels or self.authenticated_channels:
+            explicit_sorts: Dict[str, CPSASortEnum] = {}
+            for var_decl in self.variables:
+                explicit_sorts[var_decl.name] = var_decl.sort
+                explicit_sorts[sanitize_cpsa_symbol(var_decl.name)] = var_decl.sort
+
+            trace_channels: Set[str] = {
+                sanitize_cpsa_symbol(ev.channel)
+                for ev in self.trace
+                if ev.direction in ("send", "recv") and ev.channel
+            }
+            existing_input_syms: Set[str] = {
+                sanitize_cpsa_symbol(item) for item in self.inputs if isinstance(item, str)
+            }
+
+            for field_label, chan_list in (
+                ("confidential_channels", self.confidential_channels),
+                ("authenticated_channels", self.authenticated_channels),
+            ):
+                for raw_ch in chan_list:
+                    if not isinstance(raw_ch, str) or not raw_ch.strip():
+                        raise ValueError(
+                            f"Invalid empty channel entry in role '{self.role_name}'.{field_label}."
+                        )
+                    clean_ch = sanitize_cpsa_symbol(raw_ch)
+                    declared_sort = explicit_sorts.get(raw_ch) or explicit_sorts.get(clean_ch)
+                    if declared_sort is not None and declared_sort != CPSASortEnum.CHAN:
+                        raise ValueError(
+                            f"Channel '{raw_ch}' in role '{self.role_name}'.{field_label} has declared sort "
+                            f"'{declared_sort.value}', but CPSA `(conf ...)`/`(auth ...)` require sort 'chan'."
+                        )
+                    is_known_chan = declared_sort == CPSASortEnum.CHAN or clean_ch in trace_channels
+                    if is_known_chan and clean_ch in trace_channels:
+                        # Auto-ensure structural `chan` variable appears in `inputs` (matching `chan` handling)
+                        if clean_ch not in existing_input_syms:
+                            self.inputs.append(clean_ch)
+                            existing_input_syms.add(clean_ch)
+                            logger.debug(
+                                "Role '%s': auto-added channel '%s' from %s to inputs",
+                                self.role_name,
+                                clean_ch,
+                                field_label,
+                            )
+                    elif not is_known_chan:
+                        logger.warning(
+                            "Role '%s': channel '%s' in %s is neither declared with sort 'chan' nor used in trace; "
+                            "it will be ignored during .scm emission and crypto checks.",
+                            self.role_name,
+                            raw_ch,
+                            field_label,
+                        )
+                    else:
+                        logger.warning(
+                            "Role '%s': declared channel '%s' in %s does not appear in any send/recv trace event.",
+                            self.role_name,
+                            clean_ch,
+                            field_label,
+                        )
+
+        logger.debug(
+            "Validated role '%s': vars=%d, trace_events=%d, inputs=%d, conf=%d, auth=%d",
+            self.role_name,
+            len(self.variables),
+            len(self.trace),
+            len(self.inputs),
+            len(self.confidential_channels),
+            len(self.authenticated_channels),
+        )
         return self
 
-    def get_sanitized_var_sorts(self) -> Dict[str, str]:
+    def get_sanitized_var_sorts(
+        self,
+        macro_expander: Optional[Callable[[Any], Any]] = None,
+        declared_macros: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, str]:
         """Returns the complete map of sanitized variable names to CPSA sort strings for this role,
         including variables implied by key constructors (`ltk`, `bltk`, `pubk`, `privk`, `invk`),
         channels (`chan`), and memory locations (`locn`).
@@ -201,8 +245,18 @@ class CPSAProtocolRole(BaseModel):
             sanitize_cpsa_symbol(var.name) for var in self.variables if var.sort == CPSASortEnum.NAME
         }
         implied_sorts: Dict[str, str] = {}
+
+        def _expand_if_needed(term: Any) -> Any:
+            return macro_expander(term) if macro_expander is not None else term
+
         for event in self.trace:
-            _collect_implied_variable_sorts(event.message_term, implied_sorts, akey_vars, name_vars)
+            _collect_implied_variable_sorts(
+                _expand_if_needed(event.message_term),
+                implied_sorts,
+                akey_vars,
+                name_vars,
+                declared_macros=declared_macros,
+            )
         for term in (
             self.unique_originating
             + self.unique_generated
@@ -212,10 +266,22 @@ class CPSAProtocolRole(BaseModel):
             + self.outputs
             + self.gen_st
         ):
-            _collect_implied_variable_sorts(term, implied_sorts, akey_vars, name_vars)
+            _collect_implied_variable_sorts(
+                _expand_if_needed(term),
+                implied_sorts,
+                akey_vars,
+                name_vars,
+                declared_macros=declared_macros,
+            )
         for fact in self.facts:
             for ft in fact[1:] if isinstance(fact, list) and len(fact) > 1 else []:
-                _collect_implied_variable_sorts(ft, implied_sorts, akey_vars, name_vars)
+                _collect_implied_variable_sorts(
+                    _expand_if_needed(ft),
+                    implied_sorts,
+                    akey_vars,
+                    name_vars,
+                    declared_macros=declared_macros,
+                )
 
         var_sorts: Dict[str, str] = {}
         for var_decl in self.variables:
@@ -239,8 +305,18 @@ class CPSAProtocolRole(BaseModel):
                     var_sorts.setdefault(clean_loc, CPSASortEnum.LOCN.value)
         return var_sorts
 
-    def to_cpsa_json(self) -> List[Any]:
-        var_sorts_map = self.get_sanitized_var_sorts()
+    def to_cpsa_json(
+        self,
+        declared_macro_names: Optional[Set[str]] = None,
+        macro_expander: Optional[Callable[[Any], Any]] = None,
+    ) -> List[Any]:
+        macro_stub_map: Optional[Dict[str, int]] = (
+            {m: 0 for m in declared_macro_names} if declared_macro_names else None
+        )
+        var_sorts_map = self.get_sanitized_var_sorts(
+            macro_expander=macro_expander,
+            declared_macros=macro_stub_map,
+        )
         akey_vars = {k for k, v in var_sorts_map.items() if v == CPSASortEnum.AKEY.value} | {
             var.name for var in self.variables if var.sort == CPSASortEnum.AKEY
         }
@@ -262,6 +338,7 @@ class CPSAProtocolRole(BaseModel):
                     name_vars=name_vars,
                     declared_vars=declared_vars,
                     quote_undeclared=True,
+                    declared_macros=macro_stub_map,
                 )
             if event.direction in ("send", "recv") and event.channel:
                 clean_chan = sanitize_cpsa_symbol(event.channel)
@@ -281,7 +358,7 @@ class CPSAProtocolRole(BaseModel):
         extract_term_tokens(trace_form, trace_tokens)
         reserved_operators = {
             "pubk", "privk", "invk", "ltk", "cat", "enc", "hash", "trace", "send", "recv", "load", "stor"
-        } | CPSA_ALL_OPERATORS
+        } | CPSA_ALL_OPERATORS | (declared_macro_names or set())
 
         # Group declared variables by sort, keeping all declared variables and any implied variables that occur in trace
         sort_to_vars: Dict[str, List[str]] = {}
@@ -318,12 +395,24 @@ class CPSAProtocolRole(BaseModel):
         dh_exponent_vars = {k for k, v in var_sorts_map.items() if v in ("rndx", "expt")}
         effective_uniq_orig: List[Any] = []
         effective_uniq_gen: List[Any] = [
-            normalize_cpsa_term(t, akey_vars=akey_vars, name_vars=name_vars, declared_vars=declared_vars, quote_undeclared=True)
+            normalize_cpsa_term(
+                t,
+                akey_vars=akey_vars,
+                name_vars=name_vars,
+                declared_vars=declared_vars,
+                quote_undeclared=True,
+                declared_macros=macro_stub_map,
+            )
             for t in self.unique_generated
         ]
         for raw_term in self.unique_originating:
             term = normalize_cpsa_term(
-                raw_term, akey_vars=akey_vars, name_vars=name_vars, declared_vars=declared_vars, quote_undeclared=True
+                raw_term,
+                akey_vars=akey_vars,
+                name_vars=name_vars,
+                declared_vars=declared_vars,
+                quote_undeclared=True,
+                declared_macros=macro_stub_map,
             )
             if isinstance(term, str) and term in dh_exponent_vars:
                 if term not in effective_uniq_gen:
@@ -340,7 +429,14 @@ class CPSAProtocolRole(BaseModel):
             role_form.append(["uniq-gen"] + valid_uniq_gen)
 
         normalized_non_orig = [
-            normalize_cpsa_term(t, akey_vars=akey_vars, name_vars=name_vars, declared_vars=declared_vars, quote_undeclared=True)
+            normalize_cpsa_term(
+                t,
+                akey_vars=akey_vars,
+                name_vars=name_vars,
+                declared_vars=declared_vars,
+                quote_undeclared=True,
+                declared_macros=macro_stub_map,
+            )
             for t in self.non_originating
         ]
         valid_non_orig = [t for t in normalized_non_orig if _term_vars_in_trace(t)]
@@ -348,20 +444,30 @@ class CPSAProtocolRole(BaseModel):
             role_form.append(["non-orig"] + valid_non_orig)
 
         normalized_pen_non_orig = [
-            normalize_cpsa_term(t, akey_vars=akey_vars, name_vars=name_vars, declared_vars=declared_vars, quote_undeclared=True)
+            normalize_cpsa_term(
+                t,
+                akey_vars=akey_vars,
+                name_vars=name_vars,
+                declared_vars=declared_vars,
+                quote_undeclared=True,
+                declared_macros=macro_stub_map,
+            )
             for t in self.pen_non_originating
         ]
         valid_pen_non_orig = [t for t in normalized_pen_non_orig if _term_vars_in_trace(t)]
         if valid_pen_non_orig:
             role_form.append(["pen-non-orig"] + valid_pen_non_orig)
 
-        if self.confidential_channels:
-            role_form.append(["conf"] + [sanitize_cpsa_symbol(c) for c in self.confidential_channels])
-        if self.authenticated_channels:
-            role_form.append(["auth"] + [sanitize_cpsa_symbol(c) for c in self.authenticated_channels])
         if self.gen_st:
             valid_gen_st = [
-                normalize_cpsa_term(t, akey_vars=akey_vars, name_vars=name_vars, declared_vars=declared_vars, quote_undeclared=True)
+                normalize_cpsa_term(
+                    t,
+                    akey_vars=akey_vars,
+                    name_vars=name_vars,
+                    declared_vars=declared_vars,
+                    quote_undeclared=True,
+                    declared_macros=macro_stub_map,
+                )
                 for t in self.gen_st
             ]
             valid_gen_st = [t for t in valid_gen_st if _term_vars_in_trace(t)]
@@ -370,20 +476,16 @@ class CPSAProtocolRole(BaseModel):
         if self.facts:
             role_form.append(["facts"] + self.facts)
 
-        # Deterministic cpsa4roletran procedural inputs synthesis:
+        # Honest MITRE cpsa4roletran procedural inputs sanitization (per 02_Role_Translations_Manual.md):
         # 1. Every input/output variable must occur in trace.
-        # 2. All trace channels and locations must be included in inputs.
+        # 2. Only structural trace channels (chan) and memory locations (locn) are auto-prepended.
         # 3. No uniq-orig or uniq-gen value may appear in inputs (cpsa4roletran.md).
         # 4. Each input must be a basic value or channel/locn (no compound cat/enc/hash).
-        # 5. Any variable or key constructor needed before being bound by recv/load must be in inputs.
+        # 5. NEVER silently auto-inject undeclared private keys, shared keys, nonces, or hash preimages:
+        #    let MITRE `cpsa4roletran` catch missing ownership/executability defects honestly.
         orig_set = {str(t) for t in (valid_uniq_orig + valid_uniq_gen)}
-        non_orig_set = {str(t) for t in (valid_non_orig + valid_pen_non_orig)}
 
         valid_inputs: List[Any] = []
-        known_vars: Set[str] = {
-            t for t in (valid_uniq_orig + valid_uniq_gen) if isinstance(t, str)
-        } | set(used_channels) | set(used_locations)
-
         for chan_name in used_channels:
             if chan_name not in valid_inputs:
                 valid_inputs.append(chan_name)
@@ -391,7 +493,7 @@ class CPSAProtocolRole(BaseModel):
             if loc_name not in valid_inputs and loc_name not in orig_set:
                 valid_inputs.append(loc_name)
 
-        def _add_required_input(candidate: Any) -> None:
+        def _add_declared_input(candidate: Any) -> None:
             if _is_quoted_tag_literal(candidate):
                 return
             if str(candidate) in orig_set:
@@ -402,8 +504,6 @@ class CPSAProtocolRole(BaseModel):
                 return
             if candidate not in valid_inputs:
                 valid_inputs.append(candidate)
-            if isinstance(candidate, str):
-                known_vars.add(candidate)
 
         for input_term in self.inputs:
             normalized_input = normalize_cpsa_term(
@@ -412,76 +512,9 @@ class CPSAProtocolRole(BaseModel):
                 name_vars=name_vars,
                 declared_vars=declared_vars,
                 quote_undeclared=True,
+                declared_macros=macro_stub_map,
             )
-            _add_required_input(normalized_input)
-
-        def _require_buildable(term: Any) -> None:
-            if isinstance(term, str):
-                if not _is_quoted_tag_literal(term) and term in declared_sanitized and term not in known_vars:
-                    _add_required_input(term)
-            elif isinstance(term, list) and term:
-                op = term[0]
-                if op in CPSA_KEY_CONSTRUCTOR_OPERATORS:
-                    _add_required_input(term)
-                else:
-                    for sub in term[1:]:
-                        _require_buildable(sub)
-
-        def _process_recv_term(term: Any) -> None:
-            if isinstance(term, str):
-                if not _is_quoted_tag_literal(term) and term in declared_sanitized:
-                    known_vars.add(term)
-            elif isinstance(term, list) and term:
-                op = term[0]
-                if op == "cat":
-                    for sub in term[1:]:
-                        _process_recv_term(sub)
-                elif op == "enc" and len(term) >= 2:
-                    key_term = term[-1]
-                    dec_key = _invert_cpsa_key(key_term, akey_vars)
-                    payload_tokens: Set[str] = set()
-                    for p in term[1:-1]:
-                        extract_term_tokens(p, payload_tokens)
-                    payload_vars = {
-                        t
-                        for t in (payload_tokens - reserved_operators)
-                        if not _is_quoted_tag_literal(t) and t in declared_sanitized
-                    }
-                    has_unbound_payload = bool(payload_vars - known_vars)
-                    if _is_valid_roletran_input_term(dec_key):
-                        is_unprovided_invk = isinstance(dec_key, list) and dec_key and dec_key[0] == "invk"
-                        is_peer_secret_key = (
-                            isinstance(dec_key, list)
-                            and dec_key
-                            and dec_key[0] in ("privk", "invk")
-                            and str(dec_key) in non_orig_set
-                            and not has_unbound_payload
-                        )
-                        if not is_peer_secret_key and not is_unprovided_invk:
-                            if isinstance(dec_key, str):
-                                if dec_key not in known_vars:
-                                    _add_required_input(dec_key)
-                            else:
-                                _add_required_input(dec_key)
-                    else:
-                        _require_buildable(dec_key)
-                    for p in term[1:-1]:
-                        _process_recv_term(p)
-                elif op in CPSA_KEY_CONSTRUCTOR_OPERATORS:
-                    _add_required_input(term)
-                else:
-                    for sub in term[1:]:
-                        _require_buildable(sub)
-
-        for event_sexpr in normalized_events:
-            if len(event_sexpr) < 2:
-                continue
-            ev_dir = event_sexpr[0]
-            ev_msg = event_sexpr[-1]
-            if ev_dir in ("send", "stor"):
-                _require_buildable(ev_msg)
-            elif ev_dir in ("recv", "load"):
-                _process_recv_term(ev_msg)
+            _add_declared_input(normalized_input)
 
         if valid_inputs:
             role_form.append(["inputs"] + valid_inputs)
@@ -496,6 +529,7 @@ class CPSAProtocolRole(BaseModel):
                     name_vars=name_vars,
                     declared_vars=declared_vars,
                     quote_undeclared=True,
+                    declared_macros=macro_stub_map,
                 )
                 if str(normalized_output) in input_set:
                     continue
@@ -506,8 +540,42 @@ class CPSAProtocolRole(BaseModel):
             if valid_outputs:
                 role_form.append(["outputs"] + valid_outputs)
 
+        # Emit `(conf ...)` and `(auth ...)` AFTER `(inputs ...)` / `(outputs ...)` and BEFORE `(comment ...)`
+        valid_conf: List[str] = []
+        for raw_ch in self.confidential_channels:
+            clean_ch = sanitize_cpsa_symbol(raw_ch)
+            if (
+                clean_ch in trace_tokens
+                and var_sorts_map.get(clean_ch) == CPSASortEnum.CHAN.value
+                and clean_ch not in valid_conf
+            ):
+                valid_conf.append(clean_ch)
+        if valid_conf:
+            role_form.append(["conf"] + valid_conf)
+
+        valid_auth: List[str] = []
+        for raw_ch in self.authenticated_channels:
+            clean_ch = sanitize_cpsa_symbol(raw_ch)
+            if (
+                clean_ch in trace_tokens
+                and var_sorts_map.get(clean_ch) == CPSASortEnum.CHAN.value
+                and clean_ch not in valid_auth
+            ):
+                valid_auth.append(clean_ch)
+        if valid_auth:
+            role_form.append(["auth"] + valid_auth)
+
         clean_comment = sanitize_cpsa_comment_string(self.comment)
         if clean_comment:
             role_form.append(["comment", f'"{clean_comment}"'])
 
+        logger.debug(
+            "Serialized defrole '%s': vars=%d, trace=%d, inputs=%d, conf=%s, auth=%s",
+            self.role_name,
+            len(declared_sanitized),
+            len(normalized_events),
+            len(valid_inputs),
+            valid_conf,
+            valid_auth,
+        )
         return role_form

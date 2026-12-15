@@ -14,6 +14,7 @@ from rfc_llm.intermediate_representation.cpsa_grammar import (
     CPSA_BASIC_OPERATORS,
     CPSA_DH_OPERATORS,
     CPSA_OPERATOR_ARITY,
+    CPSA_RESERVED_MACRO_NAMES,
     CPSA_ROLE_KEYWORDS,
     CPSA_ROLE_ONLY_KEYWORDS,
     CPSA_SHARED_DECLARATION_KEYWORDS,
@@ -27,7 +28,9 @@ from rfc_llm.intermediate_representation.cpsa_grammar import (
     validate_cpsa_term_syntax,
 )
 from rfc_llm.intermediate_representation.protocol_syntax_tree import (
+    CPSAMacroDefinition,
     CPSAProtocolSpecification,
+    CPSASpecSecurityGoal,
 )
 from rfc_llm.intermediate_representation.role_models import (
     CPSAProtocolRole,
@@ -40,6 +43,7 @@ from rfc_llm.intermediate_representation.skeleton_models import (
 )
 from rfc_llm.intermediate_representation.term_normalizer import (
     CPSATerm,
+    declared_macros_scope,
     extract_term_tokens,
     normalize_cpsa_term,
     sanitize_cpsa_symbol,
@@ -66,9 +70,13 @@ __all__ = [
     "CPSA_DH_OPERATORS",
     "CPSA_ALL_OPERATORS",
     "CPSA_OPERATOR_ARITY",
+    "CPSA_RESERVED_MACRO_NAMES",
     "desugar_term_tree",
     "validate_cpsa_term_syntax",
     "CPSATerm",
+    "declared_macros_scope",
+    "CPSAMacroDefinition",
+    "CPSASpecSecurityGoal",
     "CPSAVariableDeclaration",
     "CPSATraceEvent",
     "CPSAProtocolRole",

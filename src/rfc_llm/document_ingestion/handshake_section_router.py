@@ -16,7 +16,7 @@ from rfc_llm.prompt_loader import (
     build_schema_system_prompt,
     parse_llm_json,
 )
-from rfc_llm.system_config import SYSTEM_CONFIG
+from rfc_llm.system_config import SYSTEM_CONFIG, complete_llm_request
 
 logger = get_pipeline_logger("section_router")
 
@@ -68,6 +68,47 @@ def _match_valid_toc_id(raw_id: str, valid_toc_ids: Set[str]) -> Optional[str]:
     return None
 
 
+def _append_security_considerations_sections(
+    selected_ids: List[str],
+    toc_entries: List[TOCSectionEntry],
+) -> List[str]:
+    """Ensures relevant Security Considerations sections are automatically included
+    unless already selected or covered by a selected parent section.
+    Prefers top-level Security Considerations sections (and subsections of already-selected
+    chapters) so giant multi-chapter specs do not pull in unrelated leaf subsections.
+    """
+    result = list(selected_ids)
+    sec_candidates: List[TOCSectionEntry] = []
+    for entry in toc_entries:
+        title_lower = entry.title.lower().strip()
+        is_sec_cons = (
+            title_lower == "security considerations"
+            or title_lower.startswith("security considerations ")
+            or title_lower.startswith("security considerations:")
+            or (entry.section_id.count(".") == 0 and "security considerations" in title_lower)
+        )
+        if is_sec_cons:
+            sec_candidates.append(entry)
+
+    top_level_sec = [e for e in sec_candidates if e.section_id.count(".") == 0]
+    selected_top_chapters = {sid.split(".", 1)[0] for sid in result}
+    preferred = (
+        top_level_sec
+        if top_level_sec
+        else [e for e in sec_candidates if e.section_id.split(".", 1)[0] in selected_top_chapters] or sec_candidates[:2]
+    )
+
+    for entry in preferred:
+        sec_id = entry.section_id
+        already_covered = any(
+            existing == sec_id or sec_id.startswith(f"{existing}.")
+            for existing in result
+        )
+        if not already_covered:
+            result.append(sec_id)
+    return result
+
+
 def route_handshake_sections(
     rfc_id: str,
     protocol_name: str,
@@ -113,13 +154,15 @@ def route_handshake_sections(
             max_tokens=cfg.max_tokens,
             json_mode=True,
         )
-        response = litellm.completion(
-            **llm_kwargs,
+        response = complete_llm_request(
+            llm_kwargs,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             timeout=cfg.timeout,
+            completion_fn=litellm.completion,
+            stage="router",
         )
         from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
         GLOBAL_COST_TRACKER.record_llm_call(response, role="router", model_name=model_name, stage=1)
@@ -143,10 +186,14 @@ def route_handshake_sections(
             )
             return _heuristic_section_router(toc_entries)
 
+        filtered_section_ids = _append_security_considerations_sections(filtered_section_ids, toc_entries)
         logger.info("Router selected sections %s: %s", filtered_section_ids, decision.rationale)
         return filtered_section_ids
 
     except Exception as exc:
+        from rfc_llm.cost_tracker import CostBudgetExceededError
+        if isinstance(exc, CostBudgetExceededError):
+            raise
         logger.error("LLM section router failed: %s. Using heuristic fallback.", str(exc))
         return _heuristic_section_router(toc_entries)
 
@@ -163,7 +210,6 @@ def _heuristic_section_router(toc_entries: List[TOCSectionEntry]) -> List[str]:
         "scope",
         "background",
         "iana considerations",
-        "security considerations",
         "references",
         "normative references",
         "informative references",
@@ -217,5 +263,6 @@ def _heuristic_section_router(toc_entries: List[TOCSectionEntry]) -> List[str]:
                 if len(selected_sections) >= 3:
                     break
 
+    selected_sections = _append_security_considerations_sections(selected_sections, toc_entries)
     logger.info("Heuristic router selected sections: %s", selected_sections)
     return selected_sections or (["2"] if toc_entries else [])

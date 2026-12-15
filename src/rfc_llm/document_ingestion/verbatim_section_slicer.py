@@ -41,8 +41,28 @@ def _clean_requested_sec_id(section_id: str) -> str:
     return s.rstrip(".")
 
 
+_CODE_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _update_code_fence_state(line: str, active_fence_char: Optional[str]) -> Optional[str]:
+    """Tracks Markdown/MDX fenced code blocks (``` or ~~~) so numbered lines inside examples
+    are never mistaken for section headings.
+    """
+    m = _CODE_FENCE_RE.match(line)
+    if not m:
+        return active_fence_char
+    fence_char = m.group(1)[0]
+    if active_fence_char is None:
+        return fence_char
+    if active_fence_char == fence_char:
+        return None
+    return active_fence_char
+
+
 def _find_section_start(lines: List[str], section_id: str, search_from_line: int = 0) -> Optional[int]:
-    """Finds the line index where a section heading starts at column 0 in the body text."""
+    """Finds the line index where a section heading starts at column 0 in the body text,
+    ignoring lines inside fenced code blocks.
+    """
     clean_id = _clean_requested_sec_id(section_id)
     if not clean_id:
         return None
@@ -59,20 +79,39 @@ def _find_section_start(lines: List[str], section_id: str, search_from_line: int
             re.IGNORECASE,
         )
 
+    active_fence: Optional[str] = None
+    for idx in range(0, search_from_line):
+        active_fence = _update_code_fence_state(lines[idx], active_fence)
+
     for idx in range(search_from_line, len(lines)):
         line = lines[idx]
+        next_fence = _update_code_fence_state(line, active_fence)
+        if next_fence != active_fence:
+            active_fence = next_fence
+            continue
+        if active_fence is not None:
+            continue
         if pattern.match(line) and not _TOC_DOT_LEADER_RE.search(line):
             return idx
     return None
 
 
 def _find_section_end(lines: List[str], section_id: str, start_line_idx: int) -> int:
-    """Finds the line index where `section_id` (and any of its nested subsections) ends."""
+    """Finds the line index where `section_id` (and any of its nested subsections) ends,
+    ignoring headings or numbered examples inside fenced code blocks.
+    """
     norm_id = _clean_requested_sec_id(section_id)
     sub_prefix = f"{norm_id}."
+    active_fence: Optional[str] = None
 
     for idx in range(start_line_idx + 1, len(lines)):
         line = lines[idx]
+        next_fence = _update_code_fence_state(line, active_fence)
+        if next_fence != active_fence:
+            active_fence = next_fence
+            continue
+        if active_fence is not None:
+            continue
         if _TOC_DOT_LEADER_RE.search(line):
             continue
         match = _ANY_SECTION_HEADING_RE.match(line)

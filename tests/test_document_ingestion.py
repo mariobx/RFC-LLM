@@ -13,6 +13,8 @@ from rfc_llm.document_ingestion.handshake_section_router import _heuristic_secti
 @pytest.fixture
 def tls_rfc_text() -> str:
     path = SYSTEM_CONFIG.RFCS_DIR / "rfc5246.txt"
+    if not path.is_file():
+        pytest.skip(f"Local RFC corpus file not present in clean checkout: {path}")
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return f.read()
 
@@ -20,6 +22,8 @@ def tls_rfc_text() -> str:
 @pytest.fixture
 def kerberos_rfc_text() -> str:
     path = SYSTEM_CONFIG.RFCS_DIR / "rfc4120.txt"
+    if not path.is_file():
+        pytest.skip(f"Local RFC corpus file not present in clean checkout: {path}")
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return f.read()
 
@@ -27,8 +31,55 @@ def kerberos_rfc_text() -> str:
 @pytest.fixture
 def mib_rfc_text() -> str:
     path = SYSTEM_CONFIG.RFCS_DIR / "rfc2358.txt"
+    if not path.is_file():
+        pytest.skip(f"Local RFC corpus file not present in clean checkout: {path}")
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return f.read()
+
+
+def test_synthetic_rfc_ingestion_without_external_corpus():
+    """Self-contained ingestion test that always runs in clean CI checkouts without local RFC corpus."""
+    synthetic_mib = (
+        "Network Working Group                                        J. Flick\n"
+        "Request for Comments: 2358                                  Hewlett-Packard\n"
+        "Category: Standards Track                                    June 1998\n\n\n"
+        "          Definitions of Managed Objects for the Ethernet-like\n"
+        "                            Interface Types\n\n"
+        "Abstract\n\n"
+        "   This memo defines a portion of the Management Information Base (MIB)\n"
+        "   for use with network management protocols in the Internet community.\n\n"
+        + "   SNMP MIB object definitions and counters.\n" * 60
+    )
+    mib_res = filter_rfc_header(synthetic_mib)
+    assert mib_res.is_eligible is False
+    assert any(term in mib_res.disqualification_reason.lower() for term in ["mib", "managed objects"])
+
+    synthetic_proto = (
+        "Network Working Group                                          A. Smith\n"
+        "Request for Comments: 9998                                     Example\n"
+        "Category: Standards Track                                  October 2026\n\n\n"
+        "                    Example Authenticated Key Exchange\n\n"
+        "Abstract\n\n"
+        "   This document defines an authenticated Diffie-Hellman handshake.\n\n"
+        "Table of Contents\n\n"
+        "   1. Introduction .................................................... 2\n"
+        "   2. Handshake Protocol .............................................. 3\n"
+        "   3. Security Considerations ......................................... 4\n\n"
+        "1.  Introduction\n\n"
+        + "   Background text.\n" * 20
+        + "\n2.  Handshake Protocol\n\n"
+        + "   Client sends g^x and NonceC. Server replies g^y, NonceS, and SIG_S.\n" * 20
+        + "\n3.  Security Considerations\n\n"
+        + "   Freshness of g^x and g^y MUST be enforced.\n" * 15
+    )
+    hdr = filter_rfc_header(synthetic_proto)
+    assert hdr.is_eligible is True
+    assert hdr.rfc_id == "RFC 9998"
+    toc = parse_table_of_contents(synthetic_proto)
+    assert [e.section_id for e in toc] == ["1", "2", "3"]
+    sliced = slice_verbatim_sections(synthetic_proto, ["2", "3"])
+    assert "Client sends g^x" in sliced
+    assert "Security Considerations" in sliced
 
 
 def test_header_filter_accepts_tls(tls_rfc_text: str):

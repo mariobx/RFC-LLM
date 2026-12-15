@@ -8,6 +8,8 @@ compatibility for external callers and `unittest.mock.patch` targets.
 import litellm
 
 from rfc_llm.generate_think.dataset_builder import (
+    DPO_CODE_ONLY_JSON_SYSTEM_PROMPT,
+    DPO_CODE_ONLY_SCM_SYSTEM_PROMPT,
     SFT_JSON_COMPACT_SYSTEM_PROMPT,
     SFT_SYSTEM_PROMPT,
     TIER_RANK,
@@ -20,11 +22,13 @@ from rfc_llm.generate_think.dataset_builder import (
     _render_chatml_training_text,
     _resolve_index_trajectory_path,
     _write_companion_training_files,
+    build_dpo_audit_report,
     build_json_sft_system_prompt,
     discover_trajectories,
     materialize_protocol_bundle,
     update_metadata_index_with_think_file,
 )
+from rfc_llm.generate_think.mutant_dpo_generator import generate_compiler_verified_mutant_dpo_pairs
 from rfc_llm.generate_think.deterministic import (
     _compile_deterministic_json_reasoning_steps,
     _extract_compiler_backtracking_summary,
@@ -84,6 +88,10 @@ __all__ = [
     "TIER_RANK",
     "SFT_SYSTEM_PROMPT",
     "SFT_JSON_COMPACT_SYSTEM_PROMPT",
+    "DPO_CODE_ONLY_SCM_SYSTEM_PROMPT",
+    "DPO_CODE_ONLY_JSON_SYSTEM_PROMPT",
+    "build_dpo_audit_report",
+    "generate_compiler_verified_mutant_dpo_pairs",
     "VALID_TARGET_FORMATS",
     "VALID_JSON_SYSTEM_PROMPT_MODES",
     "DEFAULT_JSON_SYSTEM_PROMPT_MODE",

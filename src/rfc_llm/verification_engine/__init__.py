@@ -14,10 +14,22 @@ from rfc_llm.verification_engine.compiler_diagnostic_repair import (
     formulate_rag_diagnostic_query,
     repair_protocol_specification,
 )
+from rfc_llm.verification_engine.crypto_regression_guard import (
+    CryptoRegressionReport,
+    audit_ast_dict_crypto_regression,
+    audit_repair_crypto_regression,
+)
 from rfc_llm.verification_engine.mitre_build_orchestrator import (
     CPSABuildArtifacts,
     CPSABuildError,
     execute_mitre_make_build,
+)
+from rfc_llm.verification_engine.mitre_goal_verifier import (
+    MITREGoalOutcome,
+    MITREGoalVerificationReport,
+    execute_mitre_goal_verification,
+    generate_mitre_goals_scm,
+    parse_goalsat_output,
 )
 from rfc_llm.verification_engine.roletran_executability_gate import (
     RoletranVerificationResult,
@@ -53,9 +65,17 @@ __all__ = [
     "CPSABuildArtifacts",
     "CPSABuildError",
     "execute_mitre_make_build",
+    "MITREGoalOutcome",
+    "MITREGoalVerificationReport",
+    "generate_mitre_goals_scm",
+    "parse_goalsat_output",
+    "execute_mitre_goal_verification",
     "fallback_sanitize_diagnostic_query",
     "formulate_rag_diagnostic_query",
     "repair_protocol_specification",
+    "CryptoRegressionReport",
+    "audit_repair_crypto_regression",
+    "audit_ast_dict_crypto_regression",
     "SNOWBALL_HERALD_PORTFOLIO",
     "generate_snowball_autopsy_report",
     "inject_herald_options_into_scm",

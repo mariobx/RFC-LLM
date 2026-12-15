@@ -136,7 +136,15 @@ class DPOContrastivePair(BaseModel):
     """Compiler-verified Direct Preference Optimization (DPO) contrastive pair."""
 
     stage: str = Field(..., description="Verification stage where rejection occurred ('stage5_roletran' or 'stage6_cpsa4')")
-    attempt_number: int = Field(..., description="1-based repair attempt index")
+    attempt_number: int = Field(..., description="1-based repair attempt index (0 for compiler-verified mutants)")
+    pair_source: Literal["repair_log", "compiler_mutant"] = Field(
+        default="repair_log",
+        description="Origin of the rejected negative ('repair_log' from Stage 5/6 self-healing or 'compiler_mutant' verified against MITRE binaries)",
+    )
+    mutation_type: Optional[str] = Field(
+        default=None,
+        description="Specific single-defect mutation name when pair_source == 'compiler_mutant'",
+    )
     compiler_diagnostic: str = Field(..., description="Exact compiler or solver error diagnostic that rejected the candidate")
     rag_query: Optional[str] = Field(default=None, description="RAG query used to retrieve MITRE CPSA manual guidance")
     retrieved_chunk_ids: List[Union[int, str]] = Field(

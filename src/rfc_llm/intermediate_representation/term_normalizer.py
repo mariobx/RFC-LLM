@@ -5,10 +5,12 @@ term normalization (Equation 10.1 / Table 10.3), implied variable sort inference
 and `cpsa4roletran` key/input validation utilities.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
-from typing import Annotated, Any, Dict, List, Optional, Set, Union
+from typing import Annotated, Any, Dict, Iterator, List, Mapping, Optional, Set, Union
 
-from pydantic import AfterValidator, BeforeValidator, WithJsonSchema
+from pydantic import AfterValidator, BeforeValidator, ValidationInfo, WithJsonSchema
 
 from rfc_llm.intermediate_representation.algebraic_sorts import CPSASortEnum
 from rfc_llm.intermediate_representation.cpsa_grammar import (
@@ -22,24 +24,78 @@ from rfc_llm.intermediate_representation.cpsa_grammar import (
 
 __all__ = [
     "CPSATerm",
+    "declared_macros_scope",
     "sanitize_cpsa_symbol",
     "sanitize_cpsa_comment_string",
     "extract_term_tokens",
     "normalize_cpsa_term",
 ]
 
+# Scoped map of `{macro_name: arity}` active only during `CPSAProtocolSpecification` validation
+# or an explicit `with declared_macros_scope(...):` block. Standalone `CPSATraceEvent` stays strict.
+_ACTIVE_DECLARED_MACROS: ContextVar[Optional[Dict[str, int]]] = ContextVar(
+    "_ACTIVE_DECLARED_MACROS",
+    default=None,
+)
 
-def _validate_cpsa_term(value: Any) -> Any:
-    validate_cpsa_term_syntax(value, algebra="diffie-hellman")
+
+@contextmanager
+def declared_macros_scope(macros: Optional[Mapping[str, int]]) -> Iterator[None]:
+    """Context manager scoping declared `defmacro` names and arities for CPSATerm validation."""
+    normalized: Optional[Dict[str, int]] = (
+        {str(k): int(v) for k, v in macros.items()} if macros else None
+    )
+    token = _ACTIVE_DECLARED_MACROS.set(normalized)
+    try:
+        yield
+    finally:
+        _ACTIVE_DECLARED_MACROS.reset(token)
+
+
+def _resolve_declared_macros(info: Optional[ValidationInfo] = None) -> Optional[Dict[str, int]]:
+    """Resolves active declared macros from ContextVar and/or Pydantic `info.context['declared_macros']`."""
+    merged: Dict[str, int] = {}
+    active = _ACTIVE_DECLARED_MACROS.get()
+    if active:
+        merged.update(active)
+    if info is not None and isinstance(info.context, dict):
+        ctx_macros = info.context.get("declared_macros")
+        if isinstance(ctx_macros, Mapping):
+            for k, v in ctx_macros.items():
+                if isinstance(k, str) and isinstance(v, int):
+                    merged[k] = v
+    return merged or None
+
+
+def _desugar_cpsa_term_with_info(value: Any, info: ValidationInfo) -> Any:
+    return desugar_term_tree(value, declared_macros=_resolve_declared_macros(info))
+
+
+def _validate_cpsa_term_with_info(value: Any, info: ValidationInfo) -> Any:
+    validate_cpsa_term_syntax(
+        value,
+        algebra="diffie-hellman",
+        declared_macros=_resolve_declared_macros(info),
+    )
+    return value
+
+
+def _validate_cpsa_term(value: Any, *, declared_macros: Optional[Dict[str, int]] = None) -> Any:
+    effective_macros = declared_macros if declared_macros is not None else _ACTIVE_DECLARED_MACROS.get()
+    validate_cpsa_term_syntax(
+        value,
+        algebra="diffie-hellman",
+        declared_macros=effective_macros,
+    )
     return value
 
 
 # Strongly-typed CPSA term AST: enforces canonical syntax, algebra compatibility,
-# and operator arity while providing an explicit enum/grammar JSON schema to LLMs.
+# and operator/macro arity while providing an explicit enum/grammar JSON schema to LLMs.
 CPSATerm = Annotated[
     Union[str, int, List[Any]],
-    BeforeValidator(desugar_term_tree),
-    AfterValidator(_validate_cpsa_term),
+    BeforeValidator(_desugar_cpsa_term_with_info),
+    AfterValidator(_validate_cpsa_term_with_info),
     WithJsonSchema(CPSA_TERM_JSON_SCHEMA),
 ]
 
@@ -117,9 +173,11 @@ def _collect_implied_variable_sorts(
     implied_sorts: Dict[str, str],
     akey_vars: Set[str],
     name_vars: Set[str],
+    declared_macros: Optional[Dict[str, int]] = None,
 ) -> None:
     """Infers mandatory CPSA 4.4.9 variable sorts from operator positions (e.g. `ltk`/`pubk`/`privk` -> `name`)."""
-    desugared = desugar_term_tree(term)
+    effective_macros = declared_macros if declared_macros is not None else _ACTIVE_DECLARED_MACROS.get()
+    desugared = desugar_term_tree(term, declared_macros=effective_macros)
     if not isinstance(desugared, list) or not desugared:
         return
     op = desugared[0]
@@ -154,7 +212,13 @@ def _collect_implied_variable_sorts(
             implied_sorts.setdefault(key_arg, CPSASortEnum.SKEY.value)
 
     for sub in desugared[1:]:
-        _collect_implied_variable_sorts(sub, implied_sorts, akey_vars, name_vars)
+        _collect_implied_variable_sorts(
+            sub,
+            implied_sorts,
+            akey_vars,
+            name_vars,
+            declared_macros=effective_macros,
+        )
 
 
 def _invert_cpsa_key(key_term: Any, akey_vars: Set[str]) -> Any:
@@ -191,6 +255,7 @@ def normalize_cpsa_term(
     name_vars: Optional[Set[str]] = None,
     declared_vars: Optional[Set[str]] = None,
     quote_undeclared: bool = False,
+    declared_macros: Optional[Dict[str, int]] = None,
 ) -> Any:
     """Recursively validates and normalizes message terms into valid CPSA 4.4.9 forms.
 
@@ -200,7 +265,8 @@ def normalize_cpsa_term(
     3. Expanding bare 'gen' or 'one' in DH expressions to ['gen'] / ['one'] when not declared as variables.
     4. Auto-quoting undeclared constant atoms/numbers as CPSA string tag literals when `quote_undeclared=True`.
     """
-    desugared = desugar_term_tree(term)
+    effective_macros = declared_macros if declared_macros is not None else _ACTIVE_DECLARED_MACROS.get()
+    desugared = desugar_term_tree(term, declared_macros=effective_macros)
     if isinstance(desugared, list):
         if not desugared:
             return desugared
@@ -252,6 +318,7 @@ def normalize_cpsa_term(
                 name_vars=name_vars,
                 declared_vars=declared_vars,
                 quote_undeclared=quote_undeclared,
+                declared_macros=effective_macros,
             )
             for subterm in normalized_list[1:]
         ]

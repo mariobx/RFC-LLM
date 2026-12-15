@@ -7,7 +7,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 from rfc_llm.system_config import SYSTEM_CONFIG
@@ -70,6 +70,24 @@ class CPSABuildArtifacts(BaseModel):
         default_factory=list,
         description="Search-order herald flags that deterministically resolved a state-space snowball in Tier 1",
     )
+    goals_scm_path: Optional[Path] = Field(default=None, description="Synthesized MITRE `(defgoal ...)` verification file")
+    goals_txt_path: Optional[Path] = Field(default=None, description="MITRE `cpsa4` goal analysis output (.txt)")
+    goalsat_txt_path: Optional[Path] = Field(default=None, description="MITRE `cpsa4goalsat` satisfaction summary (.txt)")
+    goal_verification: Optional[dict] = Field(
+        default=None,
+        description="Structured MITRE `defgoal` + `cpsa4goalsat` verification report",
+    )
+    sas_txt_path: Optional[Path] = Field(
+        default=None,
+        description="MITRE `cpsa4sas` Shape Analysis Sentences output (.txt)",
+    )
+    sas_report: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Structured MITRE `cpsa4sas` Shape Analysis Sentences report",
+    )
+
+
+MITREBuildArtifacts = CPSABuildArtifacts
 
 
 class CPSABuildError(Exception):
@@ -126,6 +144,7 @@ def execute_mitre_make_build(
     output_directory: Optional[Path] = None,
     build_full_graph: bool = True,
     timeout_seconds: Optional[int] = None,
+    spec_security_goals: Optional[List[Any]] = None,
 ) -> CPSABuildArtifacts:
     """Orchestrates GNU Make to compile a Scheme model through cpsa4, cpsa4shapes, and cpsa4graph."""
     build_dir = output_directory or scm_path.parent
@@ -149,7 +168,13 @@ def execute_mitre_make_build(
 
     # Remove stale derived artifacts before running make so each attempt is fresh
     def _clean_derived_artifacts() -> None:
-        for stale_name in (f"{stem}.txt", f"{stem}_shapes.txt", f"{stem}_shapes.xhtml", f"{stem}.xhtml"):
+        for stale_name in (
+            f"{stem}.txt",
+            f"{stem}_shapes.txt",
+            f"{stem}_shapes.xhtml",
+            f"{stem}.xhtml",
+            f"{stem}_sas.txt",
+        ):
             stale_file = build_dir / stale_name
             if stale_file.exists():
                 stale_file.unlink()
@@ -307,6 +332,78 @@ def execute_mitre_make_build(
     shapes_count = _count_shapes_in_file(shapes_txt)
     logger.info("Build SUCCESS: Generated %s with %d realized shapes", shapes_xhtml.name, shapes_count)
 
+    # Target 2.5: MITRE `cpsa4sas` Shape Analysis Sentences Extraction
+    sas_txt_path: Optional[Path] = None
+    sas_report_dict: Optional[Dict[str, Any]] = None
+    try:
+        from rfc_llm.verification_engine.mitre_toolchain_extras import (
+            detect_algebra_from_cpsa_text,
+            extract_shape_analysis_sentences,
+        )
+
+        trace_text_for_alg = trace_txt.read_text(encoding="utf-8", errors="replace")
+        detected_algebra = detect_algebra_from_cpsa_text(trace_text_for_alg)
+        candidate_sas_path = build_dir / f"{stem}_sas.txt"
+        sas_rep = extract_shape_analysis_sentences(
+            trace_txt,
+            algebra=detected_algebra,
+            output_path=candidate_sas_path,
+            timeout_seconds=float(max_budget_sec),
+        )
+        sas_report_dict = sas_rep.model_dump()
+        if sas_rep.executed and sas_rep.sas_txt_path and Path(sas_rep.sas_txt_path).exists():
+            sas_txt_path = Path(sas_rep.sas_txt_path)
+            logger.info(
+                "MITRE cpsa4sas extracted %d Shape Analysis Sentence(s) (algebra=%s, duration_ms=%.2f) -> %s",
+                sas_rep.formulas_count,
+                sas_rep.algebra,
+                sas_rep.duration_ms,
+                sas_txt_path.name,
+            )
+        elif sas_rep.executed:
+            logger.info(
+                "MITRE cpsa4sas extracted %d Shape Analysis Sentence(s) (algebra=%s, duration_ms=%.2f)",
+                sas_rep.formulas_count,
+                sas_rep.algebra,
+                sas_rep.duration_ms,
+            )
+        else:
+            logger.warning(
+                "MITRE cpsa4sas extraction degraded for '%s' (algebra=%s): %s",
+                stem,
+                sas_rep.algebra,
+                sas_rep.error or "unknown error",
+            )
+    except Exception as sas_exc:
+        logger.warning("MITRE cpsa4sas extraction skipped due to error: %s", sas_exc)
+
+    # Target 3: MITRE-Native `(defgoal ...)` + `cpsa4goalsat` Security Goal Verification
+    goals_scm_path: Optional[Path] = None
+    goals_txt_path: Optional[Path] = None
+    goalsat_txt_path: Optional[Path] = None
+    goal_verification_dict: Optional[dict] = None
+    try:
+        from rfc_llm.verification_engine.mitre_goal_verifier import execute_mitre_goal_verification
+        from rfc_llm.verification_engine.trajectory_metadata_exporter import analyze_shapes_txt
+
+        shapes_analysis_for_goals = analyze_shapes_txt(shapes_txt)
+        goal_report = execute_mitre_goal_verification(
+            scm_path=target_scm_in_build,
+            output_dir=build_dir,
+            shapes_analysis=shapes_analysis_for_goals,
+            timeout_seconds=int(max_budget_sec),
+            spec_security_goals=spec_security_goals,
+        )
+        goal_verification_dict = goal_report.model_dump()
+        if goal_report.goals_scm_path and Path(goal_report.goals_scm_path).exists():
+            goals_scm_path = Path(goal_report.goals_scm_path)
+        if goal_report.goals_txt_path and Path(goal_report.goals_txt_path).exists():
+            goals_txt_path = Path(goal_report.goals_txt_path)
+        if goal_report.goalsat_txt_path and Path(goal_report.goalsat_txt_path).exists():
+            goalsat_txt_path = Path(goal_report.goalsat_txt_path)
+    except Exception as goal_exc:
+        logger.warning("MITRE defgoal/cpsa4goalsat verification skipped due to error: %s", goal_exc)
+
     return CPSABuildArtifacts(
         protocol_stem=stem,
         scm_path=target_scm_in_build,
@@ -316,4 +413,10 @@ def execute_mitre_make_build(
         shapes_graph_xhtml_path=shapes_xhtml,
         shapes_count=shapes_count,
         winning_herald_options=winning_herald_options,
+        goals_scm_path=goals_scm_path,
+        goals_txt_path=goals_txt_path,
+        goalsat_txt_path=goalsat_txt_path,
+        goal_verification=goal_verification_dict,
+        sas_txt_path=sas_txt_path,
+        sas_report=sas_report_dict,
     )

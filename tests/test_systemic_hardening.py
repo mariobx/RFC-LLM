@@ -1236,7 +1236,7 @@ class TestSFTAndDPODatasetHygiene:
         assert "comment" not in cleaned_ast["skeletons"][0]
 
     def test_normalize_dpo_scm_pair_harmonizes_normal_and_preserves_dh_herald_diff(self) -> None:
-        # Normal roletran error: harmonizes differing herald titles & strips snowball flags
+        # Normal roletran error: keeps executable herald intact on chosen and mirrors it symmetrically onto rejected
         chosen_basic = _make_scm_from_proto(
             "auth_p",
             algebra="basic",
@@ -1259,8 +1259,10 @@ class TestSFTAndDPODatasetHygiene:
             compiler_diagnostic="Received term cannot be fully destructured",
         )
         assert metrics["herald_identical"] is True
+        assert metrics["comment_delta_chars"] == 0
         assert metrics["code_diff_lines"] > 0
-        assert "(try-old-strands)" not in c_clean
+        assert "(try-old-strands)" in c_clean
+        assert "(try-old-strands)" in r_clean
         assert "(check-nonces)" not in r_clean
 
         # DH herald error: MUST preserve (algebra diffie-hellman) difference while harmonizing title
@@ -1312,16 +1314,24 @@ class TestSFTAndDPODatasetHygiene:
         assert compute_functional_body_sha256(rejected_real_1, "scm") == compute_functional_body_sha256(
             rejected_real_dup, "scm"
         )
-        # Attempt 3: comment/herald-only diff vs chosen -> must be dropped!
+        # Attempt 3: comment/herald-title-only diff vs chosen -> must be dropped!
         rejected_comment_only = chosen_scm.replace(
             '(herald "SCM Hygiene Protocol")',
-            '(herald "Only Herald Changed" (try-old-strands))',
+            '(herald "Only Herald Title Changed")',
         ).replace(
             '(comment "Client initiates handshake")',
             '(comment "Repair: fixed to satisfy cpsa4roletran")',
         )
         assert compute_functional_body_sha256(chosen_scm, "scm") == compute_functional_body_sha256(
             rejected_comment_only, "scm"
+        )
+        # Executable herald option changes MUST produce a distinct functional SHA-256!
+        with_exec_opt = chosen_scm.replace(
+            '(herald "SCM Hygiene Protocol")',
+            '(herald "SCM Hygiene Protocol" (try-old-strands))',
+        )
+        assert compute_functional_body_sha256(chosen_scm, "scm") != compute_functional_body_sha256(
+            with_exec_opt, "scm"
         )
 
         traj = _make_trajectory(
@@ -1365,7 +1375,7 @@ class TestSFTAndDPODatasetHygiene:
         assert pair.code_diff_lines > 0
         assert isinstance(pair.think_chosen_bias, int)
 
-    def test_build_sft_and_dpo_records_json_strips_herald_options_harmonizes_and_dedups(self) -> None:
+    def test_build_sft_and_dpo_records_json_preserves_herald_options_harmonizes_and_dedups(self) -> None:
         chosen_ast = _make_basic_ast(
             protocol_name="proto_json",
             herald_comment="JSON Hygiene Protocol",
@@ -1387,7 +1397,7 @@ class TestSFTAndDPODatasetHygiene:
             herald_options=["reverse-nodes"],
             include_second_flight=False,
         )
-        # Comment/herald-only diff vs chosen -> must be dropped
+        # Comment/herald-only diff vs chosen (non-snowball error mirrors herald_options) -> must be dropped
         rejected_ast_noop = _make_basic_ast(
             protocol_name="proto_json",
             herald_comment="Only Herald Differs",
@@ -1427,20 +1437,22 @@ class TestSFTAndDPODatasetHygiene:
         assert len(sft_msgs) == 3
         assert len(dpo_pairs) == 1
         pair = dpo_pairs[0]
-        chosen_body = json.loads(pair.chosen_response.split("</think>", 1)[1].strip())
-        rejected_body = json.loads(pair.rejected_response.split("</think>", 1)[1].strip())
+        assert not pair.chosen_response.startswith("<think>")
+        assert not pair.rejected_response.startswith("<think>")
+        chosen_body = json.loads(pair.chosen_response)
+        rejected_body = json.loads(pair.rejected_response)
 
-        assert "herald_options" not in chosen_body
-        assert "herald_options" not in rejected_body
+        # Executable herald_options MUST be preserved on BOTH sides (mirrored symmetrically for non-snowball errors)
+        assert chosen_body.get("herald_options") == ["try-old-strands"]
+        assert rejected_body.get("herald_options") == ["try-old-strands"]
         assert chosen_body.get("herald_comment") == rejected_body.get("herald_comment")
         assert pair.herald_identical is True
         assert pair.is_dh is False
         assert pair.error_category == "roletran_build"
         assert pair.chosen_body_sha256 != pair.rejected_body_sha256
         assert pair.code_diff_lines > 0
-        assert isinstance(pair.comment_delta_chars, int)
-        # `session_tok` is referenced in <think> and is absent from the rejected_ast_real trace/outputs
-        assert pair.think_chosen_bias >= 0
+        assert pair.comment_delta_chars == 0
+        assert pair.think_chosen_bias == 0
 
     def test_audit_think_for_dpo_leakage_detects_chosen_identifier_bias(self) -> None:
         chosen_scm = (

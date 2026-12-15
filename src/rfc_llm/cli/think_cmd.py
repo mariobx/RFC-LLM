@@ -242,6 +242,39 @@ def think_command(
             rich_help_panel="Format & Output",
         ),
     ] = False,
+    include_mutant_dpo: Annotated[
+        bool,
+        typer.Option(
+            "--include-mutant-dpo/--no-include-mutant-dpo",
+            help=(
+                "Augment repair_log DPO pairs with compiler-verified single-defect minimal-mutant DPO pairs "
+                "(verified directly against MITRE cpsa4roletran/cpsa4/cpsa4goalsat)."
+            ),
+            rich_help_panel="Format & Output",
+        ),
+    ] = True,
+    max_mutants_per_protocol: Annotated[
+        int,
+        typer.Option(
+            "--max-mutants-per-protocol",
+            min=0,
+            max=10,
+            metavar="INT",
+            help="Maximum compiler-verified mutant DPO pairs to synthesize per protocol (default: 4).",
+            rich_help_panel="Format & Output",
+        ),
+    ] = 4,
+    dpo_include_think: Annotated[
+        bool,
+        typer.Option(
+            "--dpo-include-think",
+            help=(
+                "Include <think> prefix inside DPO pairs (default: False = zero-leakage code-only DPO; "
+                "when enabled, pairs with positive chosen-identifier <think> bias are hard-dropped)."
+            ),
+            rich_help_panel="Format & Output",
+        ),
+    ] = False,
     # --- Execution ---
     workers: Annotated[
         Optional[int],
@@ -395,6 +428,9 @@ def think_command(
         timeout=effective_timeout,
         val_ratio=val_ratio,
         group_families=group_families,
+        include_mutant_dpo=include_mutant_dpo,
+        max_mutants_per_protocol=max_mutants_per_protocol,
+        dpo_include_think=dpo_include_think,
     )
     elapsed = time.monotonic() - t0
     cost_summary = get_think_cost_summary()
@@ -421,6 +457,8 @@ def think_command(
                 print(f"  DPO Val Split   : {resolved_bundle_dir / 'dpo_val_split.jsonl'}")
             if (resolved_bundle_dir / "dataset_hygiene_audit.json").exists():
                 print(f"  Hygiene Audit   : {resolved_bundle_dir / 'dataset_hygiene_audit.json'}")
+            if (resolved_bundle_dir / "dpo_audit_report.json").exists():
+                print(f"  DPO Audit       : {resolved_bundle_dir / 'dpo_audit_report.json'}")
     if failed_jobs:
         print(
             f"\n  FAILED PROTOCOLS ({len(failed_jobs)} unresolved — saved to failed_jobs.json; "

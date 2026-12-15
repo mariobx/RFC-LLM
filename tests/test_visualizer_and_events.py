@@ -242,6 +242,7 @@ def test_cli_resume_three_tier_resolution_and_overrides(tmp_path: Path, monkeypa
         return PipelineExecutionSummary(rfc_id=rfc_file_path.stem.upper(), is_eligible=False, error_message="Filtered")
 
     monkeypatch.setattr(cpsa_cmd, "run_rfc_translation_pipeline", fake_run_pipeline)
+    monkeypatch.setattr(type(cpsa_cmd.SYSTEM_CONFIG), "verify_cpsa_toolchain", lambda self: [])
 
     # Resume using bare `-r` while overriding `--model` half-way through the run
     res3 = runner.invoke(app, ["cpsa", "-r", "-o", str(out_dir), "--model", "gemini/gemini-2.5-pro"])

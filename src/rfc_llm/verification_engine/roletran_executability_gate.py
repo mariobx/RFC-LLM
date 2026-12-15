@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -153,14 +154,55 @@ def verify_role_executability(
                 roletran_algebra_supported=False,
             )
 
-        proc = subprocess.run(
-            [str(SYSTEM_CONFIG.CPSA4ROLETRAN_BIN)],
-            input=scm_content,
-            capture_output=True,
-            text=True,
-            timeout=effective_timeout,
-            check=False,
-        )
+        effective_scm_content = scm_content
+        has_defmacro = bool(re.search(r"\(\s*defmacro\b", code_only))
+        if has_defmacro:
+            from rfc_llm.verification_engine.mitre_toolchain_extras import expand_cpsa_macros
+
+            expanded_scm, did_expand = expand_cpsa_macros(
+                scm_content,
+                timeout_seconds=float(effective_timeout),
+            )
+            if did_expand:
+                logger.info(
+                    "Macros expanded via cpsa4prot -e prior to cpsa4roletran for %s (%d -> %d bytes)",
+                    scm_path.name,
+                    len(scm_content.encode("utf-8", errors="replace")),
+                    len(expanded_scm.encode("utf-8", errors="replace")),
+                )
+                effective_scm_content = expanded_scm
+                with tempfile.TemporaryDirectory(prefix="roletran_macro_") as tmpdir:
+                    expanded_path = Path(tmpdir) / f"{scm_path.stem}_expanded.scm"
+                    expanded_path.write_text(expanded_scm, encoding="utf-8")
+                    proc = subprocess.run(
+                        [str(SYSTEM_CONFIG.CPSA4ROLETRAN_BIN), str(expanded_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=effective_timeout,
+                        check=False,
+                    )
+            else:
+                logger.warning(
+                    "Protocol %s contains (defmacro ...) but cpsa4prot -e expansion failed; running cpsa4roletran on raw .scm",
+                    scm_path.name,
+                )
+                proc = subprocess.run(
+                    [str(SYSTEM_CONFIG.CPSA4ROLETRAN_BIN)],
+                    input=scm_content,
+                    capture_output=True,
+                    text=True,
+                    timeout=effective_timeout,
+                    check=False,
+                )
+        else:
+            proc = subprocess.run(
+                [str(SYSTEM_CONFIG.CPSA4ROLETRAN_BIN)],
+                input=scm_content,
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+                check=False,
+            )
 
         stderr_output = proc.stderr.strip()
         stdout_output = proc.stdout.strip()
@@ -180,7 +222,7 @@ def verify_role_executability(
             line_no = int(match.group(1))
             col_no = int(match.group(2))
             core_msg = match.group(3).strip()
-            scm_lines = scm_content.splitlines()
+            scm_lines = effective_scm_content.splitlines()
             offending_line = scm_lines[line_no - 1].strip() if 1 <= line_no <= len(scm_lines) else ""
             if offending_line:
                 clean_error = f"{core_msg} (at .scm line {line_no}, col {col_no}: `{offending_line[:160]}`)"

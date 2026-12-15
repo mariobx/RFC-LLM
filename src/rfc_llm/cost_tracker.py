@@ -25,12 +25,18 @@ from rfc_llm.system_config import SYSTEM_CONFIG
 __all__ = [
     "ModelRoleLiteral",
     "MODEL_ROLES",
+    "CostBudgetExceededError",
     "make_empty_cost_summary",
     "PipelineCostTracker",
     "GLOBAL_COST_TRACKER",
 ]
 
 logger = get_pipeline_logger("cost_tracker")
+
+
+class CostBudgetExceededError(RuntimeError):
+    """Raised when an RFC or batch exceeds its configured USD spend circuit breaker."""
+    pass
 
 ModelRoleLiteral = Literal["router", "extraction", "query", "repair", "distiller"]
 MODEL_ROLES: Tuple[str, ...] = ("router", "extraction", "query", "repair", "distiller")
@@ -123,6 +129,34 @@ class PipelineCostTracker:
         self.current_rfc: Dict[str, Any] = make_empty_cost_summary()
         self.batch_total: Dict[str, Any] = make_empty_cost_summary()
         self.rfc_history: Dict[str, Dict[str, Any]] = {}
+        self.max_rfc_cost_usd: Optional[float] = None
+        self.max_batch_cost_usd: Optional[float] = None
+
+    def set_budget_limits(
+        self,
+        *,
+        max_rfc_cost_usd: Optional[float] = None,
+        max_batch_cost_usd: Optional[float] = None,
+    ) -> None:
+        """Configures optional per-RFC and batch USD spend circuit breakers."""
+        with self._lock:
+            self.max_rfc_cost_usd = float(max_rfc_cost_usd) if (max_rfc_cost_usd is not None and float(max_rfc_cost_usd) > 0) else None
+            self.max_batch_cost_usd = float(max_batch_cost_usd) if (max_batch_cost_usd is not None and float(max_batch_cost_usd) > 0) else None
+
+    def check_budget_or_raise(self) -> None:
+        """Raises `CostBudgetExceededError` if current RFC or batch spend hit the configured USD cap."""
+        with self._lock:
+            rfc_spent = float(self.current_rfc.get("total_cost_usd", 0.0) or 0.0)
+            batch_spent = float(self.batch_total.get("total_cost_usd", 0.0) or 0.0)
+            if self.max_rfc_cost_usd is not None and rfc_spent >= self.max_rfc_cost_usd:
+                raise CostBudgetExceededError(
+                    f"Per-RFC spend cap reached: ${rfc_spent:.4f} >= ${self.max_rfc_cost_usd:.4f} "
+                    f"for {self.current_rfc_id or 'active RFC'}."
+                )
+            if self.max_batch_cost_usd is not None and batch_spent >= self.max_batch_cost_usd:
+                raise CostBudgetExceededError(
+                    f"Batch spend cap reached: ${batch_spent:.4f} >= ${self.max_batch_cost_usd:.4f}."
+                )
 
     def _ensure_live_pricing_loaded(self) -> None:
         if self._catalog_fetched:

@@ -13,6 +13,7 @@ Coordinates the 6-stage synthesis pipeline for a single RFC document:
 import datetime as dt
 import hashlib
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -24,7 +25,11 @@ from rfc_llm.document_ingestion.handshake_section_router import route_handshake_
 from rfc_llm.document_ingestion.programmatic_debloater import debloat_protocol_slice
 from rfc_llm.document_ingestion.protocol_applicability_gate import evaluate_protocol_applicability
 from rfc_llm.document_ingestion.rfc_header_filter import filter_rfc_header
-from rfc_llm.document_ingestion.rfc_style_distiller import sanitize_paired_stem, synthesize_or_load_rfc_style_slice
+from rfc_llm.document_ingestion.rfc_style_distiller import (
+    build_paired_modeling_context,
+    sanitize_paired_stem,
+    synthesize_or_load_rfc_style_slice,
+)
 from rfc_llm.document_ingestion.rfc_toc_parser import parse_table_of_contents
 from rfc_llm.document_ingestion.verbatim_section_slicer import slice_verbatim_sections
 from rfc_llm.intermediate_representation.protocol_syntax_tree import CPSAProtocolSpecification
@@ -32,6 +37,7 @@ from rfc_llm.logging_config import (
     PipelineMetricsCSVLogger,
     configure_pipeline_logging,
     get_pipeline_logger,
+    log_structured_event,
 )
 from rfc_llm.pipeline_events import GLOBAL_EVENT_BUS
 from rfc_llm.semantic_extraction import constrained_protocol_extractor
@@ -39,10 +45,12 @@ from rfc_llm.semantic_extraction.constrained_protocol_extractor import extract_p
 from rfc_llm.system_config import SYSTEM_CONFIG, StageLLMConfig
 from rfc_llm.verification_engine import compiler_diagnostic_repair
 from rfc_llm.verification_engine.compiler_diagnostic_repair import repair_protocol_specification
+from rfc_llm.verification_engine.crypto_regression_guard import audit_repair_crypto_regression
 from rfc_llm.verification_engine.mitre_build_orchestrator import (
     CPSABuildArtifacts,
     execute_mitre_make_build,
 )
+from rfc_llm.verification_engine.mitre_toolchain_extras import semantic_cpsa_diff
 from rfc_llm.verification_engine.snowball_autopsy import is_snowball_state_error
 from rfc_llm.verification_engine.roletran_executability_gate import (
     RoletranVerificationResult,
@@ -104,6 +112,73 @@ def _read_scm_safe(scm_path: Optional[Path]) -> Optional[str]:
     return None
 
 
+def _log_repair_semantic_diff(
+    stage_label: str,
+    attempt: int,
+    max_attempts: int,
+    prev_scm: Optional[str],
+    candidate_scm: Optional[str],
+) -> Optional[dict]:
+    """Compares previous vs candidate repair `.scm` via `cpsa4diff` modulo comments.
+
+    Logs full structural diff telemetry at DEBUG and emits a WARNING when a repair
+    attempt produces zero structural diff (cosmetic comment/whitespace-only patch).
+    """
+    if not prev_scm or not candidate_scm:
+        return None
+    try:
+        diff_res = semantic_cpsa_diff(
+            prev_scm,
+            candidate_scm,
+            ignore_keywords=("comment",),
+        )
+        log_structured_event(
+            logger,
+            logging.DEBUG,
+            f"{stage_label}_repair_semantic_diff",
+            attempt=attempt,
+            max_attempts=max_attempts,
+            has_structural_diff=diff_res.has_structural_diff,
+            diff_sexprs_count=diff_res.diff_sexprs_count,
+            used_binary=diff_res.used_binary,
+            duration_ms=diff_res.duration_ms,
+        )
+        if diff_res.diff_output and logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s repair attempt %d/%d semantic diff:\n%s",
+                stage_label,
+                attempt,
+                max_attempts,
+                diff_res.diff_output[:800],
+            )
+        if not diff_res.has_structural_diff:
+            log_structured_event(
+                logger,
+                logging.WARNING,
+                f"{stage_label}_cosmetic_only_repair_patch",
+                attempt=attempt,
+                max_attempts=max_attempts,
+                used_binary=diff_res.used_binary,
+                ignored_keywords=diff_res.ignored_keywords,
+                detail="No structural CPSA S-expression diff modulo comments/whitespace",
+            )
+        return {
+            "has_structural_diff": diff_res.has_structural_diff,
+            "diff_sexprs_count": diff_res.diff_sexprs_count,
+            "used_binary": diff_res.used_binary,
+            "duration_ms": diff_res.duration_ms,
+        }
+    except Exception as diff_exc:
+        logger.debug(
+            "%s semantic_cpsa_diff skipped on attempt %d/%d: %s",
+            stage_label,
+            attempt,
+            max_attempts,
+            diff_exc,
+        )
+        return None
+
+
 def _compute_ast_hash(spec: CPSAProtocolSpecification) -> str:
     """Computes a canonical SHA-256 hash of a protocol AST excluding cosmetic prose fields
     (`herald_comment`, `ineligibility_reason`, `description`, `comment`, `rfc_field`) so text variations
@@ -136,6 +211,8 @@ def _try_resolve_stage_llm_config(
     global_max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
     global_timeout: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
+    global_reasoning_effort: Optional[str] = None,
 ) -> Optional[StageLLMConfig]:
     """Resolves stage LLM config when a model is configured, returning None if unset."""
     try:
@@ -147,6 +224,8 @@ def _try_resolve_stage_llm_config(
             global_max_tokens=global_max_tokens,
             timeout=timeout,
             global_timeout=global_timeout,
+            reasoning_effort=reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
     except ValueError:
         return None
@@ -167,8 +246,11 @@ def _run_roletran_self_healing_loop(
     roletran_timeout: Optional[int] = None,
     global_max_tokens: Optional[int] = None,
     global_timeout: Optional[int] = None,
+    repair_reasoning_effort: Optional[str] = None,
+    global_reasoning_effort: Optional[str] = None,
 ) -> Tuple[CPSAProtocolSpecification, Path, RoletranVerificationResult, dict]:
     """Executes Stage 4 Roletran Check and Stage 5 Self-Healing Loop with cycle-aware RAG repair."""
+    stage4_5_start = time.monotonic()
     effective_roletran_timeout = (
         int(roletran_timeout)
         if roletran_timeout is not None and roletran_timeout > 0
@@ -229,17 +311,23 @@ def _run_roletran_self_healing_loop(
     max_attempts = SYSTEM_CONFIG.MAX_REPAIR_ATTEMPTS
     repair_attempts_log: List[dict] = []
     stable_stem = scm_path.stem
+    baseline_ast = protocol_ast.model_copy(deep=True)
+    pending_regression_feedback: Optional[str] = None
+    crypto_regression_rejections = 0
 
     while not roletran_result.is_executable and attempt < max_attempts:
         attempt += 1
         ast_hash = _compute_ast_hash(protocol_ast)
-        cycle_detected = ast_hash in seen_roletran_hashes
+        cycle_detected = (ast_hash in seen_roletran_hashes) and not pending_regression_feedback
         seen_roletran_hashes.add(ast_hash)
 
         rejected_ast_snapshot = protocol_ast.model_dump()
         rejected_scm_snapshot = _read_scm_safe(scm_path)
         failed_stderr = roletran_result.raw_stderr
         failed_diag = roletran_result.error_diagnostic
+        effective_diag = failed_diag or "Executability verification failure"
+        if pending_regression_feedback:
+            effective_diag = f"{effective_diag}\n\n{pending_regression_feedback}"
         use_searcher = bool(
             attempt >= 3
             or cycle_detected
@@ -255,6 +343,8 @@ def _run_roletran_self_healing_loop(
             global_max_tokens=global_max_tokens,
             timeout=repair_timeout,
             global_timeout=global_timeout,
+            reasoning_effort=repair_reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
         try:
             live_query_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
@@ -281,7 +371,7 @@ def _run_roletran_self_healing_loop(
             stage=5,
             attempt=attempt,
             max_attempts=max_attempts,
-            diagnostic=roletran_result.error_diagnostic,
+            diagnostic=effective_diag,
             cycle_detected=cycle_detected,
             model=live_repair_cfg.model,
             query_model=live_query_cfg.model if use_searcher else "Pinned CPSA Header (Direct)",
@@ -300,9 +390,9 @@ def _run_roletran_self_healing_loop(
                 f"Attempt #{entry.get('attempt_number')}: {entry.get('parsed_diagnostic') or entry.get('repair_exception')}"
                 for entry in repair_attempts_log[-4:]
             ]
-            protocol_ast = repair_protocol_specification(
+            candidate_ast = repair_protocol_specification(
                 failing_spec=protocol_ast,
-                error_diagnostic=roletran_result.error_diagnostic or "Executability verification failure",
+                error_diagnostic=effective_diag,
                 verbatim_slice=verbatim_slice,
                 failure_stage="roletran",
                 model=live_repair_cfg.model,
@@ -314,8 +404,53 @@ def _run_roletran_self_healing_loop(
                 timeout=live_repair_cfg.timeout,
                 query_max_tokens=live_query_cfg.max_tokens,
                 query_timeout=live_query_cfg.timeout,
+                reasoning_effort=live_repair_cfg.reasoning_effort,
             )
+            repair_meta = compiler_diagnostic_repair.LAST_REPAIR_METADATA
+            reg_report = audit_repair_crypto_regression(
+                baseline_ast,
+                candidate_ast,
+                compiler_diagnostic=failed_diag or "",
+            )
+            if not reg_report.passed:
+                crypto_regression_rejections += 1
+                pending_regression_feedback = reg_report.format_diagnostic()
+                logger.warning(
+                    "Stage 5 anti-weakening guardrail REJECTED repair attempt %d/%d: %s",
+                    attempt,
+                    max_attempts,
+                    "; ".join(reg_report.violations),
+                )
+                repair_attempts_log.append({
+                    "attempt_number": attempt,
+                    "cycle_detected": cycle_detected,
+                    "rejected_ast": rejected_ast_snapshot,
+                    "rejected_scm": rejected_scm_snapshot,
+                    "raw_stderr": failed_stderr,
+                    "parsed_diagnostic": effective_diag,
+                    "rag_query": repair_meta.get("rag_query"),
+                    "retrieved_chunk_ids": list(repair_meta.get("retrieved_chunk_ids", [])),
+                    "searcher_diagnosis": repair_meta.get("searcher_diagnosis"),
+                    "searcher_turns": list(repair_meta.get("searcher_turns", [])),
+                    "repaired_ast": candidate_ast.model_dump(),
+                    "repaired_scm": None,
+                    "crypto_regression_rejected": True,
+                    "crypto_regression_violations": list(reg_report.violations),
+                    "passed_after_repair": False,
+                })
+                continue
+
+            pending_regression_feedback = None
+            protocol_ast = candidate_ast
             scm_path = emit_cpsa_scheme(protocol_ast, target_output_dir, filename_prefix=stable_stem)
+            repaired_scm_snapshot = _read_scm_safe(scm_path)
+            diff_telemetry = _log_repair_semantic_diff(
+                "stage5",
+                attempt,
+                max_attempts,
+                rejected_scm_snapshot,
+                repaired_scm_snapshot,
+            )
             GLOBAL_EVENT_BUS.emit(
                 "stage_completed",
                 stage=3,
@@ -331,23 +466,28 @@ def _run_roletran_self_healing_loop(
                 model="cpsa4roletran + cpsa4 -l 1",
             )
             roletran_result = verify_role_executability(scm_path, timeout_seconds=effective_roletran_timeout)
-            repair_meta = compiler_diagnostic_repair.LAST_REPAIR_METADATA
-            repair_attempts_log.append({
+            attempt_entry = {
                 "attempt_number": attempt,
                 "cycle_detected": cycle_detected,
                 "rejected_ast": rejected_ast_snapshot,
                 "rejected_scm": rejected_scm_snapshot,
                 "raw_stderr": failed_stderr,
-                "parsed_diagnostic": failed_diag,
+                "parsed_diagnostic": effective_diag,
                 "rag_query": repair_meta.get("rag_query"),
                 "retrieved_chunk_ids": list(repair_meta.get("retrieved_chunk_ids", [])),
                 "searcher_diagnosis": repair_meta.get("searcher_diagnosis"),
                 "searcher_turns": list(repair_meta.get("searcher_turns", [])),
                 "repaired_ast": protocol_ast.model_dump(),
-                "repaired_scm": _read_scm_safe(scm_path),
+                "repaired_scm": repaired_scm_snapshot,
+                "crypto_regression_rejected": False,
+                "crypto_regression_violations": [],
                 "passed_after_repair": roletran_result.is_executable,
-            })
+            }
+            if diff_telemetry is not None:
+                attempt_entry["semantic_diff"] = diff_telemetry
+            repair_attempts_log.append(attempt_entry)
         except Exception as repair_error:
+            from rfc_llm.cost_tracker import CostBudgetExceededError
             logger.error("Self-healing repair exception on attempt %d: %s", attempt, repair_error)
             repair_attempts_log.append({
                 "attempt_number": attempt,
@@ -363,16 +503,37 @@ def _run_roletran_self_healing_loop(
                 "repair_exception": str(repair_error),
                 "passed_after_repair": False,
             })
+            if isinstance(repair_error, CostBudgetExceededError):
+                logger.warning("Cost budget circuit breaker tripped during Stage 5 repair; halting repair loop.")
+                break
             time.sleep(2)
             continue
 
+    stage4_5_duration = round(time.monotonic() - stage4_5_start, 3)
     if roletran_result.is_executable:
-        logger.info("Roletran executability check passed.")
+        log_structured_event(
+            logger,
+            logging.INFO,
+            "stage4_5_completed",
+            status="passed",
+            validator=roletran_result.validator_binary,
+            initial_passed=initial_passed,
+            attempts=attempt,
+            crypto_regression_rejections=crypto_regression_rejections,
+            duration_s=stage4_5_duration,
+        )
         GLOBAL_EVENT_BUS.emit("stage_completed", stage=5, status="passed", attempts=attempt)
     else:
-        logger.warning(
-            "Roletran pre-flight executability check unfulfilled (%s). Proceeding directly to MITRE CPSA solver verification...",
-            roletran_result.error_diagnostic,
+        log_structured_event(
+            logger,
+            logging.WARNING,
+            "stage4_5_completed",
+            status="unfulfilled",
+            validator=roletran_result.validator_binary,
+            attempts=attempt,
+            crypto_regression_rejections=crypto_regression_rejections,
+            duration_s=stage4_5_duration,
+            diagnostic=roletran_result.error_diagnostic,
         )
         GLOBAL_EVENT_BUS.emit(
             "stage_completed",
@@ -388,6 +549,7 @@ def _run_roletran_self_healing_loop(
         "initial_passed": initial_passed,
         "final_passed": roletran_result.is_executable,
         "total_attempts": attempt,
+        "crypto_regression_rejections_count": crypto_regression_rejections,
         "compiled_defproc_output": roletran_result.procedural_defproc_code,
         "repair_attempts": repair_attempts_log,
     }
@@ -411,8 +573,12 @@ def _run_mitre_solver_self_healing_loop(
     roletran_timeout: Optional[int] = None,
     global_max_tokens: Optional[int] = None,
     global_timeout: Optional[int] = None,
+    repair_reasoning_effort: Optional[str] = None,
+    global_reasoning_effort: Optional[str] = None,
+    baseline_ast: Optional[CPSAProtocolSpecification] = None,
 ) -> Tuple[CPSAProtocolSpecification, Path, Optional[CPSABuildArtifacts], int, Optional[str], dict]:
     """Executes Stage 6 CPSA Compilation and shape realization with cycle-aware RAG self-healing."""
+    stage6_start = time.monotonic()
     effective_cpsa_timeout = (
         int(cpsa_timeout)
         if cpsa_timeout is not None and cpsa_timeout > 0
@@ -440,9 +606,20 @@ def _run_mitre_solver_self_healing_loop(
     max_attempts = SYSTEM_CONFIG.MAX_REPAIR_ATTEMPTS if roletran_result.is_executable else 0
     solver_attempts_log: List[dict] = []
     stable_stem = scm_path.stem
+    effective_baseline_ast = (
+        baseline_ast.model_copy(deep=True)
+        if baseline_ast is not None
+        else protocol_ast.model_copy(deep=True)
+    )
+    pending_regression_feedback: Optional[str] = None
+    skip_build_after_rejection = False
+    crypto_regression_rejections = 0
 
     while build_attempt <= max_attempts:
         try:
+            if skip_build_after_rejection:
+                skip_build_after_rejection = False
+                raise RuntimeError(last_build_error or "Previous repair patch rejected by anti-weakening guardrail")
             if build_attempt > 0 and not roletran_result.is_executable and roletran_result.roletran_algebra_supported:
                 raise RuntimeError(
                     f"Pre-flight roletran check rejected repaired model (<15ms syntax/executability gate): "
@@ -460,6 +637,7 @@ def _run_mitre_solver_self_healing_loop(
                 scm_path,
                 target_output_dir,
                 timeout_seconds=effective_cpsa_timeout,
+                spec_security_goals=protocol_ast.spec_security_goals,
             )
             if artifacts.winning_herald_options:
                 protocol_ast.herald_options = list(artifacts.winning_herald_options)
@@ -471,7 +649,7 @@ def _run_mitre_solver_self_healing_loop(
             if build_attempt < max_attempts:
                 build_attempt += 1
                 ast_hash = _compute_ast_hash(protocol_ast)
-                cycle_detected = ast_hash in seen_solver_hashes
+                cycle_detected = (ast_hash in seen_solver_hashes) and not pending_regression_feedback
                 seen_solver_hashes.add(ast_hash)
 
                 rejected_ast_snapshot = protocol_ast.model_dump()
@@ -493,6 +671,8 @@ def _run_mitre_solver_self_healing_loop(
                     global_max_tokens=global_max_tokens,
                     timeout=repair_timeout,
                     global_timeout=global_timeout,
+                    reasoning_effort=repair_reasoning_effort,
+                    global_reasoning_effort=global_reasoning_effort,
                 )
                 try:
                     live_query_cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
@@ -540,12 +720,14 @@ def _run_mitre_solver_self_healing_loop(
                             f"MITRE CPSA make / solver failure:\n{last_build_error}\n\n"
                             f"Pre-flight Roletran Executability Diagnostic:\n{roletran_result.error_diagnostic}"
                         )
+                    if pending_regression_feedback:
+                        combined_diagnostic = f"{combined_diagnostic}\n\n{pending_regression_feedback}"
 
                     prior_solver_summaries = [
                         f"Attempt #{entry.get('attempt_number')}: {_compact_diagnostic_headline(entry.get('parsed_diagnostic') or entry.get('repair_exception') or '')}"
                         for entry in solver_attempts_log[-4:]
                     ]
-                    protocol_ast = repair_protocol_specification(
+                    candidate_ast = repair_protocol_specification(
                         failing_spec=protocol_ast,
                         error_diagnostic=combined_diagnostic,
                         verbatim_slice=verbatim_slice,
@@ -559,8 +741,52 @@ def _run_mitre_solver_self_healing_loop(
                         timeout=live_repair_cfg.timeout,
                         query_max_tokens=live_query_cfg.max_tokens,
                         query_timeout=live_query_cfg.timeout,
+                        reasoning_effort=live_repair_cfg.reasoning_effort,
                     )
+                    repair_meta = compiler_diagnostic_repair.LAST_REPAIR_METADATA
+                    reg_report = audit_repair_crypto_regression(
+                        effective_baseline_ast,
+                        candidate_ast,
+                        compiler_diagnostic=combined_diagnostic,
+                    )
+                    if not reg_report.passed:
+                        crypto_regression_rejections += 1
+                        pending_regression_feedback = reg_report.format_diagnostic()
+                        skip_build_after_rejection = True
+                        logger.warning(
+                            "Stage 6 anti-weakening guardrail REJECTED repair attempt %d/%d: %s",
+                            build_attempt,
+                            max_attempts,
+                            "; ".join(reg_report.violations),
+                        )
+                        solver_attempts_log.append({
+                            "attempt_number": build_attempt,
+                            "cycle_detected": cycle_detected,
+                            "rejected_ast": rejected_ast_snapshot,
+                            "rejected_scm": rejected_scm_snapshot,
+                            "raw_stderr": last_build_error,
+                            "parsed_diagnostic": combined_diagnostic,
+                            "rag_query": repair_meta.get("rag_query"),
+                            "retrieved_chunk_ids": list(repair_meta.get("retrieved_chunk_ids", [])),
+                            "repaired_ast": candidate_ast.model_dump(),
+                            "repaired_scm": None,
+                            "crypto_regression_rejected": True,
+                            "crypto_regression_violations": list(reg_report.violations),
+                            "passed_after_repair": False,
+                        })
+                        continue
+
+                    pending_regression_feedback = None
+                    protocol_ast = candidate_ast
                     scm_path = emit_cpsa_scheme(protocol_ast, target_output_dir, filename_prefix=stable_stem)
+                    repaired_scm_snapshot = _read_scm_safe(scm_path)
+                    diff_telemetry = _log_repair_semantic_diff(
+                        "stage6",
+                        build_attempt,
+                        max_attempts,
+                        rejected_scm_snapshot,
+                        repaired_scm_snapshot,
+                    )
                     GLOBAL_EVENT_BUS.emit(
                         "stage_completed",
                         stage=3,
@@ -576,8 +802,7 @@ def _run_mitre_solver_self_healing_loop(
                             "Repaired spec failed roletran executability: %s",
                             roletran_result.error_diagnostic,
                         )
-                    repair_meta = compiler_diagnostic_repair.LAST_REPAIR_METADATA
-                    solver_attempts_log.append({
+                    solver_entry = {
                         "attempt_number": build_attempt,
                         "cycle_detected": cycle_detected,
                         "rejected_ast": rejected_ast_snapshot,
@@ -587,10 +812,16 @@ def _run_mitre_solver_self_healing_loop(
                         "rag_query": repair_meta.get("rag_query"),
                         "retrieved_chunk_ids": list(repair_meta.get("retrieved_chunk_ids", [])),
                         "repaired_ast": protocol_ast.model_dump(),
-                        "repaired_scm": _read_scm_safe(scm_path),
+                        "repaired_scm": repaired_scm_snapshot,
+                        "crypto_regression_rejected": False,
+                        "crypto_regression_violations": [],
                         "passed_after_repair": False,
-                    })
+                    }
+                    if diff_telemetry is not None:
+                        solver_entry["semantic_diff"] = diff_telemetry
+                    solver_attempts_log.append(solver_entry)
                 except Exception as repair_error:
+                    from rfc_llm.cost_tracker import CostBudgetExceededError
                     logger.error("Build self-healing exception on attempt %d: %s", build_attempt, repair_error)
                     solver_attempts_log.append({
                         "attempt_number": build_attempt,
@@ -606,16 +837,45 @@ def _run_mitre_solver_self_healing_loop(
                         "repair_exception": str(repair_error),
                         "passed_after_repair": False,
                     })
+                    if isinstance(repair_error, CostBudgetExceededError):
+                        logger.warning("Cost budget circuit breaker tripped during Stage 6 repair; halting repair loop.")
+                        last_build_error = str(repair_error)
+                        break
                     time.sleep(2)
                     continue
             else:
                 break
+
+    stage6_duration = round(time.monotonic() - stage6_start, 3)
+    sas_report = (artifacts.sas_report or {}) if artifacts is not None else {}
+    goal_ver = (artifacts.goal_verification or {}) if artifacts is not None else {}
+    sas_formulas_count = int(sas_report.get("formulas_count", 0)) if artifacts is not None else 0
+    defgoal_verdict = str(goal_ver.get("overall_status", "NOT_RUN")) if artifacts is not None else "NOT_RUN"
+    defgoal_satisfied_summary = (
+        f"{int(goal_ver.get('satisfied_count', 0))}/{int(goal_ver.get('goals_count', 0))}"
+        if artifacts is not None and goal_ver.get("goals_count") is not None
+        else None
+    )
+    log_structured_event(
+        logger,
+        logging.INFO if artifacts is not None else logging.WARNING,
+        "stage6_completed",
+        status="passed" if artifacts is not None else "failed",
+        attempts=build_attempt,
+        shapes_count=artifacts.shapes_count if artifacts is not None else 0,
+        sas_formulas_count=sas_formulas_count,
+        defgoal_verdict=defgoal_verdict,
+        defgoal_satisfied=defgoal_satisfied_summary,
+        crypto_regression_rejections=crypto_regression_rejections,
+        duration_s=stage6_duration,
+    )
 
     stage6_record = {
         "validator_binary": "cpsa4",
         "initial_passed": build_attempt == 0 and artifacts is not None,
         "final_passed": artifacts is not None,
         "total_attempts": build_attempt,
+        "crypto_regression_rejections_count": crypto_regression_rejections,
         "repair_attempts": solver_attempts_log,
     }
     return protocol_ast, scm_path, artifacts, build_attempt, last_build_error, stage6_record
@@ -649,6 +909,9 @@ def run_rfc_translation_pipeline(
     repair_timeout: Optional[int] = None,
     cpsa_timeout: Optional[int] = None,
     roletran_timeout: Optional[int] = None,
+    global_reasoning_effort: Optional[str] = None,
+    extraction_reasoning_effort: Optional[str] = None,
+    repair_reasoning_effort: Optional[str] = None,
 ) -> PipelineExecutionSummary:
     """Executes the end-to-end RFC to formally verified MITRE CPSA synthesis pipeline."""
     start_time = time.time()
@@ -686,6 +949,8 @@ def run_rfc_translation_pipeline(
         global_max_tokens=global_max_tokens,
         timeout=extraction_timeout,
         global_timeout=global_timeout,
+        reasoning_effort=extraction_reasoning_effort,
+        global_reasoning_effort=global_reasoning_effort,
     )
     repair_cfg = _try_resolve_stage_llm_config(
         "repair",
@@ -695,6 +960,8 @@ def run_rfc_translation_pipeline(
         global_max_tokens=global_max_tokens,
         timeout=repair_timeout,
         global_timeout=global_timeout,
+        reasoning_effort=repair_reasoning_effort,
+        global_reasoning_effort=global_reasoning_effort,
     )
     query_cfg = _try_resolve_stage_llm_config(
         "query",
@@ -775,6 +1042,7 @@ def run_rfc_translation_pipeline(
     intake_checkpoint_file = target_output_dir / "intake_checkpoint.json"
     initial_ast_path = target_output_dir / "initial_ast.json"
     has_completed_trajectory = target_output_dir.exists() and any(target_output_dir.glob("*_trajectory.json"))
+    stage1_start = time.monotonic()
     can_resume_stage1 = (
         resume_checkpoint
         and not has_completed_trajectory
@@ -1169,9 +1437,10 @@ def run_rfc_translation_pipeline(
     )
 
     rfc_style_slice: Optional[str] = None
+    rfc_style_fidelity_audit: Optional[dict] = None
     if rfc_style:
         try:
-            rfc_style_slice, distill_meta = synthesize_or_load_rfc_style_slice(
+            candidate_rfc_style, distill_meta = synthesize_or_load_rfc_style_slice(
                 stem=paired_stem,
                 doc_id=rfc_number_str,
                 protocol_name=final_protocol_name,
@@ -1185,14 +1454,29 @@ def run_rfc_translation_pipeline(
                 max_tokens=distill_cfg.max_tokens if distill_cfg else (distill_max_tokens if distill_max_tokens is not None else global_max_tokens),
                 timeout=distill_cfg.timeout if distill_cfg else (distill_timeout if distill_timeout is not None else global_timeout),
             )
-            modeling_slice = rfc_style_slice
-            logger.info(
-                "Using --rfc-style slice (%s, %d chars, cache_hit=%s)",
-                distill_meta.get("run_rfc_style_path") or f"{paired_stem}__rfc_style.txt",
-                len(rfc_style_slice),
-                distill_meta.get("cache_hit", False),
-            )
+            rfc_style_fidelity_audit = distill_meta.get("fidelity_audit")
+            if distill_meta.get("fidelity_passed", True):
+                rfc_style_slice = candidate_rfc_style
+                modeling_slice = build_paired_modeling_context(rfc_style_slice, debloated_slice)
+                logger.info(
+                    "Using fidelity-verified --rfc-style + verbatim paired context (%s, %d + %d chars, recall=%.0f%%, cache_hit=%s)",
+                    distill_meta.get("run_rfc_style_path") or f"{paired_stem}__rfc_style.txt",
+                    len(rfc_style_slice),
+                    len(debloated_slice),
+                    float((rfc_style_fidelity_audit or {}).get("crypto_token_recall", 1.0)) * 100.0,
+                    distill_meta.get("cache_hit", False),
+                )
+            else:
+                logger.warning(
+                    "RFC-style distillation failed fidelity audit (%s); auto-falling back to $0 de-bloated verbatim slice.",
+                    "; ".join((rfc_style_fidelity_audit or {}).get("violations", [])),
+                )
+                rfc_style_slice = None
+                modeling_slice = debloated_slice
         except Exception as distill_exc:
+            from rfc_llm.cost_tracker import CostBudgetExceededError
+            if isinstance(distill_exc, CostBudgetExceededError):
+                raise
             logger.warning(
                 "RFC-style distillation failed (%s); falling back to $0 de-bloated slice.",
                 distill_exc,
@@ -1202,9 +1486,25 @@ def run_rfc_translation_pipeline(
     else:
         modeling_slice = debloated_slice
 
+    log_structured_event(
+        logger,
+        logging.INFO,
+        "stage1_completed",
+        rfc_id=rfc_number_str,
+        protocol=final_protocol_name,
+        sections=len(target_sections),
+        sliced_lines=slice_lines_count,
+        debloated_chars=len(debloated_slice),
+        rfc_style_active=bool(rfc_style_slice),
+        resumed=can_resume_stage1,
+        duration_s=round(time.monotonic() - stage1_start, 3),
+    )
+
     # -------------------------------------------------------------------------
     # STAGE 2: JSON CPSA Generation
     # -------------------------------------------------------------------------
+    stage2_start = time.monotonic()
+    stage2_resumed = False
     GLOBAL_EVENT_BUS.emit(
         "stage_started",
         stage=2,
@@ -1213,6 +1513,7 @@ def run_rfc_translation_pipeline(
     )
     try:
         if resume_checkpoint and not has_completed_trajectory and initial_ast_path.exists() and initial_ast_path.stat().st_size > 0:
+            stage2_resumed = True
             protocol_ast = CPSAProtocolSpecification.model_validate_json(
                 initial_ast_path.read_text(encoding="utf-8")
             )
@@ -1234,9 +1535,32 @@ def run_rfc_translation_pipeline(
                 model=extraction_cfg.model if extraction_cfg else (extraction_model or global_model),
                 max_tokens=extraction_cfg.max_tokens if extraction_cfg else (extraction_max_tokens if extraction_max_tokens is not None else global_max_tokens),
                 timeout=extraction_cfg.timeout if extraction_cfg else (extraction_timeout if extraction_timeout is not None else global_timeout),
+                reasoning_effort=extraction_cfg.reasoning_effort if extraction_cfg else (extraction_reasoning_effort or global_reasoning_effort),
             )
             # Immediately persist Stage 2 AST checkpoint to disk before Stage 3 (cpsa4json) runs
             initial_ast_path.write_text(protocol_ast.model_dump_json(indent=2), encoding="utf-8")
+        conf_channels_count = sum(len(r.confidential_channels) for r in protocol_ast.roles) + sum(
+            len(s.confidential_channels) for s in protocol_ast.skeletons
+        )
+        auth_channels_count = sum(len(r.authenticated_channels) for r in protocol_ast.roles) + sum(
+            len(s.authenticated_channels) for s in protocol_ast.skeletons
+        )
+        log_structured_event(
+            logger,
+            logging.INFO,
+            "stage2_completed",
+            rfc_id=rfc_number_str,
+            protocol=protocol_ast.protocol_name,
+            algebra=protocol_ast.message_algebra,
+            roles=len(protocol_ast.roles),
+            skeletons=len(protocol_ast.skeletons),
+            macros=len(protocol_ast.macros),
+            conf_channels=conf_channels_count,
+            auth_channels=auth_channels_count,
+            spec_security_goals=len(protocol_ast.spec_security_goals),
+            resumed=stage2_resumed,
+            duration_s=round(time.monotonic() - stage2_start, 3),
+        )
         GLOBAL_EVENT_BUS.emit(
             "stage_completed",
             stage=2,
@@ -1480,9 +1804,11 @@ def run_rfc_translation_pipeline(
     }
     scm_path: Optional[Path] = None
     artifacts: Optional[CPSABuildArtifacts] = None
+    roletran_result: Optional[RoletranVerificationResult] = None
     build_attempt = 0
     last_build_error = "Unknown compilation failure"
 
+    stage3_start = time.monotonic()
     GLOBAL_EVENT_BUS.emit(
         "stage_started",
         stage=3,
@@ -1492,6 +1818,14 @@ def run_rfc_translation_pipeline(
     try:
         scm_path = emit_cpsa_scheme(protocol_ast, target_output_dir)
         stage2_record["initial_scm"] = _read_scm_safe(scm_path)
+        log_structured_event(
+            logger,
+            logging.INFO,
+            "stage3_completed",
+            rfc_id=rfc_number_str,
+            scm_file=scm_path.name,
+            duration_s=round(time.monotonic() - stage3_start, 3),
+        )
         GLOBAL_EVENT_BUS.update_accepted_tab(
             tab_index,
             protocol_name=protocol_ast.protocol_name or final_protocol_name,
@@ -1499,6 +1833,7 @@ def run_rfc_translation_pipeline(
         )
         GLOBAL_EVENT_BUS.emit("stage_completed", stage=3, scm_path=str(scm_path))
 
+        initial_stage2_ast_baseline = protocol_ast.model_copy(deep=True)
         # -------------------------------------------------------------------------
         # STAGE 4 & 5: Roletran Check (<15 ms) & Self-Healing Loop
         # -------------------------------------------------------------------------
@@ -1517,6 +1852,8 @@ def run_rfc_translation_pipeline(
             roletran_timeout=roletran_timeout,
             global_max_tokens=global_max_tokens,
             global_timeout=global_timeout,
+            repair_reasoning_effort=repair_cfg.reasoning_effort if repair_cfg else repair_reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
         )
 
         # -------------------------------------------------------------------------
@@ -1539,6 +1876,9 @@ def run_rfc_translation_pipeline(
             roletran_timeout=roletran_timeout,
             global_max_tokens=global_max_tokens,
             global_timeout=global_timeout,
+            repair_reasoning_effort=repair_cfg.reasoning_effort if repair_cfg else repair_reasoning_effort,
+            global_reasoning_effort=global_reasoning_effort,
+            baseline_ast=initial_stage2_ast_baseline,
         )
     except Exception as downstream_exc:
         last_build_error = f"Stage 3-6 toolchain error: {downstream_exc}"
@@ -1571,6 +1911,9 @@ def run_rfc_translation_pipeline(
         debloated_slice=debloated_slice,
         rfc_style_slice=rfc_style_slice,
         paired_stem=paired_stem,
+        goal_verification=artifacts.goal_verification if artifacts else None,
+        rfc_style_fidelity_audit=rfc_style_fidelity_audit,
+        sas_report=artifacts.sas_report if artifacts else None,
     )
 
     quality_tier = "REJECTED"
@@ -1607,6 +1950,7 @@ def run_rfc_translation_pipeline(
         if att.get("rag_query") or att.get("retrieved_chunk_ids")
     )
 
+    roletran_is_exec = bool(roletran_result.is_executable) if roletran_result is not None else False
     if artifacts is None:
         compact_err = _compact_diagnostic_headline(last_build_error)
         error_msg = f"MITRE make build failed after {build_attempt} repair attempts: {compact_err}"
@@ -1631,7 +1975,7 @@ def run_rfc_translation_pipeline(
         csv_recorder.log_run(
             rfc_id=rfc_id,
             is_eligible=True,
-            status="PARTIAL" if roletran_result.is_executable else "FAILED",
+            status="PARTIAL" if roletran_is_exec else "FAILED",
             quality_tier=quality_tier,
             protocol_name=final_protocol_name,
             message_algebra=protocol_ast.message_algebra,
@@ -1639,7 +1983,7 @@ def run_rfc_translation_pipeline(
             sliced_lines_count=slice_lines_count,
             role_count=len(protocol_ast.roles),
             preskeleton_count=len(protocol_ast.skeletons),
-            roletran_passed=roletran_result.is_executable,
+            roletran_passed=roletran_is_exec,
             solver_passed=False,
             shapes_count=0,
             explored_skeletons_count=explored_skeletons_count,
@@ -1669,7 +2013,7 @@ def run_rfc_translation_pipeline(
         GLOBAL_EVENT_BUS.update_accepted_tab(
             tab_index,
             protocol_name=protocol_ast.protocol_name or final_protocol_name,
-            status="PARTIAL" if roletran_result.is_executable else "FAILED",
+            status="PARTIAL" if roletran_is_exec else "FAILED",
             quality_tier=quality_tier,
             total_attempts=total_repairs,
             duration_seconds=round(elapsed, 2),
@@ -1689,7 +2033,7 @@ def run_rfc_translation_pipeline(
             is_eligible=True,
             selected_sections=target_sections,
             sliced_lines_count=slice_lines_count,
-            roletran_passed=roletran_result.is_executable,
+            roletran_passed=roletran_is_exec,
             build_successful=False,
             trajectory_json_path=trajectory_path,
             quality_tier=quality_tier,
@@ -1776,6 +2120,21 @@ def run_rfc_translation_pipeline(
 
     logger.info("================================================================")
     logger.info("Pipeline Complete for %s in %.2fs! (Quality Tier: %s)", rfc_id, elapsed, quality_tier)
+    final_sas_count = int((artifacts.sas_report or {}).get("formulas_count", 0))
+    final_defgoal_verdict = str((artifacts.goal_verification or {}).get("overall_status", "NOT_RUN"))
+    log_structured_event(
+        logger,
+        logging.INFO,
+        "pipeline_completed",
+        rfc_id=rfc_id,
+        protocol=protocol_ast.protocol_name or final_protocol_name,
+        quality_tier=quality_tier,
+        shapes_count=artifacts.shapes_count,
+        sas_formulas_count=final_sas_count,
+        defgoal_verdict=final_defgoal_verdict,
+        total_repairs=total_repairs,
+        duration_s=round(elapsed, 3),
+    )
     if sec_findings:
         logger.info(
             "Security Findings: Auth=%s | Agreement=%s | Secrecy=%s | Anomalies=%s",
