@@ -4938,7 +4938,14 @@
         || entries.find(e => e.name === 'metadata_index.json');
 
       const trajAtDepth2 = entries.some(e => e.name.endsWith('_trajectory.json') && e.parts.length === 2);
-      const isSingleProtoDir = !csvEntry && !metaEntry && trajAtDepth2;
+      const trajAtMetaDepth3 = entries.some(
+        e => e.name.endsWith('_trajectory.json') && e.parts.length === 3 && e.parts[1] === 'metadata'
+      );
+      const chkAtDepth2 = entries.some(e => e.name === 'intake_checkpoint.json' && e.parts.length === 2);
+      const chkAtMetaDepth3 = entries.some(
+        e => e.name === 'intake_checkpoint.json' && e.parts.length === 3 && e.parts[1] === 'metadata'
+      );
+      const isSingleProtoDir = !csvEntry && !metaEntry && (trajAtDepth2 || trajAtMetaDepth3 || chkAtDepth2 || chkAtMetaDepth3);
 
       // Index paired slices anywhere in paired_slices/ or *_slices/
       const pairedDebFiles = new Map();
@@ -4978,7 +4985,8 @@
       const metaRunsById = new Map();
       if (metaJson && Array.isArray(metaJson.runs)) {
         metaJson.runs.forEach(r => {
-          const dirBase = String(r.rfc_directory || '').split('/').filter(Boolean).pop();
+          const segs = String(r.rfc_directory || '').split('/').filter(Boolean);
+          const dirBase = (segs[segs.length - 1] === 'metadata' && segs.length > 1) ? segs[segs.length - 2] : segs.pop();
           if (dirBase) metaRunsByDir.set(dirBase, r);
           if (r.rfc_id) metaRunsById.set(normId(r.rfc_id), r);
         });
@@ -5024,8 +5032,11 @@
 
       for (const dirName of sortedBucketKeys) {
         const list = protoBuckets.get(dirName);
-        const trajEntry = list.find(e => e.name.endsWith('_trajectory.json'));
-        const chkEntry = list.find(e => e.name === 'intake_checkpoint.json');
+        const parentOf = (e) => e.parts.length >= 2 ? e.parts[e.parts.length - 2] : '';
+        const trajEntry = list.find(e => e.name.endsWith('_trajectory.json') && parentOf(e) === 'metadata')
+          || list.find(e => e.name.endsWith('_trajectory.json'));
+        const chkEntry = list.find(e => e.name === 'intake_checkpoint.json' && parentOf(e) === 'metadata')
+          || list.find(e => e.name === 'intake_checkpoint.json');
 
         if (!trajEntry) {
           if (chkEntry) {
@@ -5084,22 +5095,29 @@
           intake_rationale: meta.intake_rationale || ''
         };
 
-        // Load text artifacts inside folder
-        const scmEntry = list.find(e => e.name.endsWith('.scm'));
+        // Load text artifacts inside folder (4-zone first, legacy flat fallback)
+        const scmEntry = list.find(e => e.name.endsWith('.scm') && !e.name.endsWith('_goals.scm') && parentOf(e) === 'cpsa')
+          || list.find(e => e.name.endsWith('.scm') && !e.name.endsWith('_goals.scm'))
+          || list.find(e => e.name.endsWith('.scm'));
         const scmText = scmEntry ? await scmEntry.file.text() : '';
-        const verbEntry = list.find(e => e.name === 'verbatim_slice.txt');
+        const verbEntry = list.find(e => e.name === 'verbatim.txt' && parentOf(e) === 'slices')
+          || list.find(e => e.name === 'verbatim_slice.txt')
+          || list.find(e => e.name.endsWith('__verbatim.txt'));
         const verbatimSlice = meta.verbatim_rfc_slice || (verbEntry ? await verbEntry.file.text() : '');
 
-        const debEntry = list.find(e => e.name.endsWith('__debloated.txt'))
+        const debEntry = list.find(e => e.name === 'debloated.txt' && parentOf(e) === 'slices')
+          || list.find(e => e.name.endsWith('__debloated.txt'))
           || (meta.paired_stem && pairedDebFiles.has(meta.paired_stem) ? { file: pairedDebFiles.get(meta.paired_stem) } : null);
         const debloatedSlice = meta.debloated_rfc_slice || (debEntry ? await debEntry.file.text() : '');
 
-        const styleEntry = list.find(e => e.name.endsWith('__rfc_style.txt'))
+        const styleEntry = list.find(e => e.name === 'rfc_style.txt' && parentOf(e) === 'slices')
+          || list.find(e => e.name.endsWith('__rfc_style.txt'))
           || (meta.paired_stem && pairedStyleFiles.has(meta.paired_stem) ? { file: pairedStyleFiles.get(meta.paired_stem) } : null);
         const rfcStyleSlice = meta.rfc_style_slice || (styleEntry ? await styleEntry.file.text() : '');
 
         let events = [];
-        const eventsEntry = list.find(e => e.name === 'events.jsonl');
+        const eventsEntry = list.find(e => e.name === 'events.jsonl' && parentOf(e) === 'metadata')
+          || list.find(e => e.name === 'events.jsonl');
         if (eventsEntry) {
           try {
             const evTxt = await eventsEntry.file.text();
@@ -5113,7 +5131,8 @@
         }
 
         let xhtmlBlobUrl = '';
-        const xhtmlEntry = list.find(e => e.name.endsWith('_shapes.xhtml'));
+        const xhtmlEntry = list.find(e => e.name.endsWith('_shapes.xhtml') && parentOf(e) === 'cpsa')
+          || list.find(e => e.name.endsWith('_shapes.xhtml'));
         if (xhtmlEntry) {
           const rawXhtml = await xhtmlEntry.file.text();
           const patchedXhtml = injectCpsaJumpScript(rawXhtml);

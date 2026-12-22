@@ -13,7 +13,17 @@ from typing import Any, Dict, List, Optional, Set
 from aiohttp import web
 
 from rfc_llm.logging_config import PipelineMetricsCSVLogger
-from rfc_llm.pipeline_events import GLOBAL_EVENT_BUS, PipelineEvent
+from rfc_llm.pipeline_events import (
+    GLOBAL_EVENT_BUS,
+    PipelineEvent,
+    find_debloated_slice,
+    find_events_jsonl,
+    find_rfc_style_slice,
+    find_shapes_xhtml,
+    find_trajectory_in_proto_dir,
+    find_verbatim_slice,
+    resolve_proto_dir_from_trajectory,
+)
 from rfc_llm.system_config import SYSTEM_CONFIG
 
 __all__ = [
@@ -108,13 +118,15 @@ def _resolve_chunks_by_ids(chunk_ids: List[Any]) -> List[Dict[str, str]]:
 
 
 def hydrate_tab_payload(tab_summary: Dict[str, Any]) -> Dict[str, Any]:
-    """Hydrates a single numbered RFC tab on demand from disk (<rfc_dir>/events.jsonl + <stem>_trajectory.json)."""
+    """Hydrates a single numbered RFC tab on demand from disk (4-zone or legacy flat layout)."""
     rfc_dir = Path(tab_summary["rfc_dir"]) if tab_summary.get("rfc_dir") else None
     traj_path = Path(tab_summary["trajectory_path"]) if tab_summary.get("trajectory_path") else None
+    if rfc_dir and rfc_dir.name == "metadata" and traj_path and traj_path.parent == rfc_dir:
+        rfc_dir = rfc_dir.parent
     if (not traj_path or not traj_path.exists()) and rfc_dir and rfc_dir.exists():
-        candidates = sorted(rfc_dir.glob("*_trajectory.json"))
-        if candidates:
-            traj_path = candidates[0]
+        traj_path = find_trajectory_in_proto_dir(rfc_dir)
+    if not rfc_dir and traj_path:
+        rfc_dir = resolve_proto_dir_from_trajectory(traj_path)
 
     traj: Dict[str, Any] = {}
     if traj_path and traj_path.exists():
@@ -132,19 +144,21 @@ def hydrate_tab_payload(tab_summary: Dict[str, Any]) -> Dict[str, Any]:
 
     # 1. Verbatim RFC Slice + Paired Debloated / RFC-Style Companions
     verbatim_slice = meta.get("verbatim_rfc_slice") or ""
-    if not verbatim_slice and rfc_dir and (rfc_dir / "verbatim_slice.txt").exists():
-        verbatim_slice = (rfc_dir / "verbatim_slice.txt").read_text(encoding="utf-8", errors="ignore")
+    if not verbatim_slice and rfc_dir:
+        cand_verb = find_verbatim_slice(rfc_dir)
+        if cand_verb:
+            verbatim_slice = cand_verb.read_text(encoding="utf-8", errors="ignore")
 
     debloated_slice = meta.get("debloated_rfc_slice") or ""
     if not debloated_slice and rfc_dir:
-        cand_deb = next(rfc_dir.glob("*_slices/*__debloated.txt"), None) or next(rfc_dir.glob("*__debloated.txt"), None)
-        if cand_deb and cand_deb.exists():
+        cand_deb = find_debloated_slice(rfc_dir)
+        if cand_deb:
             debloated_slice = cand_deb.read_text(encoding="utf-8", errors="ignore")
 
     rfc_style_slice = meta.get("rfc_style_slice") or ""
     if not rfc_style_slice and rfc_dir:
-        cand_style = next(rfc_dir.glob("*_slices/*__rfc_style.txt"), None) or next(rfc_dir.glob("*__rfc_style.txt"), None)
-        if cand_style and cand_style.exists():
+        cand_style = find_rfc_style_slice(rfc_dir)
+        if cand_style:
             rfc_style_slice = cand_style.read_text(encoding="utf-8", errors="ignore")
 
     paired_stem = meta.get("paired_stem") or ""
@@ -154,8 +168,10 @@ def hydrate_tab_payload(tab_summary: Dict[str, Any]) -> Dict[str, Any]:
     events_jsonl_path = (
         Path(tab_summary["events_jsonl"])
         if tab_summary.get("events_jsonl")
-        else (rfc_dir / "events.jsonl" if rfc_dir else None)
+        else None
     )
+    if (not events_jsonl_path or not events_jsonl_path.exists()) and rfc_dir:
+        events_jsonl_path = find_events_jsonl(rfc_dir)
     if events_jsonl_path and events_jsonl_path.exists():
         try:
             with open(events_jsonl_path, "r", encoding="utf-8", errors="ignore") as handle:
@@ -336,10 +352,10 @@ def hydrate_tab_payload(tab_summary: Dict[str, Any]) -> Dict[str, Any]:
         events = _synthesize_events_from_trajectory(tab_summary, traj, attempts)
 
     shapes_xhtml = tab_summary.get("shapes_xhtml")
-    if not shapes_xhtml and rfc_dir and rfc_dir.exists():
-        xhtmls = sorted(rfc_dir.glob("*_shapes.xhtml"))
-        if xhtmls:
-            shapes_xhtml = str(xhtmls[0])
+    if (not shapes_xhtml or not Path(shapes_xhtml).exists()) and rfc_dir and rfc_dir.exists():
+        found_xh = find_shapes_xhtml(rfc_dir)
+        if found_xh:
+            shapes_xhtml = str(found_xh)
 
     cost_telemetry = traj.get("cost_telemetry") or tab_summary.get("cost_telemetry") or {}
     if not cost_telemetry and events:

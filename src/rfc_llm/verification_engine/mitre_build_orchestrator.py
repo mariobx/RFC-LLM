@@ -145,10 +145,12 @@ def execute_mitre_make_build(
     build_full_graph: bool = True,
     timeout_seconds: Optional[int] = None,
     spec_security_goals: Optional[List[Any]] = None,
+    security_goals_dir: Optional[Path] = None,
 ) -> CPSABuildArtifacts:
     """Orchestrates GNU Make to compile a Scheme model through cpsa4, cpsa4shapes, and cpsa4graph."""
     build_dir = output_directory or scm_path.parent
     build_dir.mkdir(parents=True, exist_ok=True)
+    goals_dir = security_goals_dir or build_dir
 
     _ensure_cpsa_makefile(build_dir)
 
@@ -173,11 +175,13 @@ def execute_mitre_make_build(
             f"{stem}_shapes.txt",
             f"{stem}_shapes.xhtml",
             f"{stem}.xhtml",
-            f"{stem}_sas.txt",
         ):
             stale_file = build_dir / stale_name
             if stale_file.exists():
                 stale_file.unlink()
+        stale_sas = goals_dir / f"{stem}_sas.txt"
+        if stale_sas.exists():
+            stale_sas.unlink()
 
     _clean_derived_artifacts()
 
@@ -343,7 +347,8 @@ def execute_mitre_make_build(
 
         trace_text_for_alg = trace_txt.read_text(encoding="utf-8", errors="replace")
         detected_algebra = detect_algebra_from_cpsa_text(trace_text_for_alg)
-        candidate_sas_path = build_dir / f"{stem}_sas.txt"
+        goals_dir.mkdir(parents=True, exist_ok=True)
+        candidate_sas_path = goals_dir / f"{stem}_sas.txt"
         sas_rep = extract_shape_analysis_sentences(
             trace_txt,
             algebra=detected_algebra,
@@ -387,9 +392,10 @@ def execute_mitre_make_build(
         from rfc_llm.verification_engine.trajectory_metadata_exporter import analyze_shapes_txt
 
         shapes_analysis_for_goals = analyze_shapes_txt(shapes_txt)
+        goals_dir.mkdir(parents=True, exist_ok=True)
         goal_report = execute_mitre_goal_verification(
             scm_path=target_scm_in_build,
-            output_dir=build_dir,
+            output_dir=goals_dir,
             shapes_analysis=shapes_analysis_for_goals,
             timeout_seconds=int(max_budget_sec),
             spec_security_goals=spec_security_goals,

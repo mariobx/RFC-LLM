@@ -1681,9 +1681,10 @@
           const rel = f.webkitRelativePath || f.name;
           const parts = rel.split('/');
           const dirKey = parts.length >= 2 ? parts.slice(0, -1).join('/') : rootName;
-          // If inside a *_slices subdir, attach to its parent protocol folder
+          // If inside a 4-zone subdir or legacy *_slices subdir, attach to its parent protocol folder
           let protoKey = dirKey;
-          if (parts.length >= 3 && parts[parts.length - 2].endsWith('_slices')) {
+          const zoneDirs = ['cpsa', 'security_goals', 'slices', 'metadata'];
+          if (parts.length >= 3 && (parts[parts.length - 2].endsWith('_slices') || zoneDirs.includes(parts[parts.length - 2]))) {
             protoKey = parts.slice(0, -2).join('/');
           }
           if (!groups.has(protoKey)) groups.set(protoKey, []);
@@ -1704,18 +1705,33 @@
             try { trajData = JSON.parse(await trajEntry.file.text()); } catch (_) {}
           }
 
-          const scmEntry = entries.find((e) => e.file.name.endsWith('.scm'));
+          const parentDirOf = (rel) => {
+            const ps = rel.split('/');
+            return ps.length >= 2 ? ps[ps.length - 2] : '';
+          };
+          const scmEntry = entries.find((e) => e.file.name.endsWith('.scm') && !e.file.name.endsWith('_goals.scm') && parentDirOf(e.rel) === 'cpsa')
+            || entries.find((e) => e.file.name.endsWith('.scm') && !e.file.name.endsWith('_goals.scm'))
+            || entries.find((e) => e.file.name.endsWith('.scm'));
           const scmCode = scmEntry
             ? await scmEntry.file.text()
             : ((trajData.final_verified_output && trajData.final_verified_output.final_scm_with_header) || '');
-          const specJsonEntry = entries.find((e) => e.file.name.endsWith('_spec.json'));
+          const specJsonEntry = entries.find((e) => e.file.name.endsWith('_spec.json') && parentDirOf(e.rel) === 'metadata')
+            || entries.find((e) => e.file.name.endsWith('_spec.json'));
           let sharedSpecJsonCode = specJsonEntry ? await specJsonEntry.file.text() : '';
           if (!sharedSpecJsonCode && trajData.final_verified_output && trajData.final_verified_output.final_ast) {
             sharedSpecJsonCode = JSON.stringify(trajData.final_verified_output.final_ast, null, 2);
           }
-          const shapesXhtmlEntry = entries.find((e) => e.file.name.endsWith('_shapes.xhtml'));
-          const fullXhtmlEntry = entries.find((e) => e.file.name.endsWith('.xhtml') && !e.file.name.endsWith('_shapes.xhtml'));
-          const sliceEntry = entries.find((e) => e.file.name === 'verbatim_slice.txt');
+          const shapesXhtmlEntry = entries.find((e) => e.file.name.endsWith('_shapes.xhtml') && parentDirOf(e.rel) === 'cpsa')
+            || entries.find((e) => e.file.name.endsWith('_shapes.xhtml'));
+          const fullXhtmlEntry = entries.find((e) => e.file.name.endsWith('.xhtml') && !e.file.name.endsWith('_shapes.xhtml') && parentDirOf(e.rel) === 'cpsa')
+            || entries.find((e) => e.file.name.endsWith('.xhtml') && !e.file.name.endsWith('_shapes.xhtml'));
+          const sliceEntry = entries.find((e) => e.file.name === 'verbatim.txt' && parentDirOf(e.rel) === 'slices')
+            || entries.find((e) => e.file.name === 'verbatim_slice.txt')
+            || entries.find((e) => e.file.name.endsWith('__verbatim.txt'));
+          const debloatedEntry = entries.find((e) => e.file.name === 'debloated.txt' && parentDirOf(e.rel) === 'slices')
+            || entries.find((e) => e.file.name.endsWith('__debloated.txt'));
+          const rfcStyleEntry = entries.find((e) => e.file.name === 'rfc_style.txt' && parentDirOf(e.rel) === 'slices')
+            || entries.find((e) => e.file.name.endsWith('__rfc_style.txt'));
 
           let shapesUrl = null;
           if (shapesXhtmlEntry) {
@@ -1732,6 +1748,8 @@
           const rfcMeta = trajData.rfc_metadata || {};
           const qa = trajData.quality_assessment || {};
           const sharedVerbatimSlice = rfcMeta.verbatim_rfc_slice || (sliceEntry ? await sliceEntry.file.text() : '');
+          const sharedDebloatedSlice = rfcMeta.debloated_rfc_slice || (debloatedEntry ? await debloatedEntry.file.text() : '');
+          const sharedRfcStyleSlice = rfcMeta.rfc_style_slice || (rfcStyleEntry ? await rfcStyleEntry.file.text() : '');
 
           const dirFiles = entries.map((e) => {
             const subRel = e.rel.startsWith(protoKey + '/') ? e.rel.slice(protoKey.length + 1) : e.file.name;
@@ -1740,10 +1758,15 @@
             if (lo.endsWith('_think.json') || lo.endsWith('_think_json.json')) kind = 'think';
             else if (lo.endsWith('_spec.json')) kind = 'spec_json';
             else if (lo.endsWith('_trajectory.json')) kind = 'trajectory';
+            else if (lo.endsWith('_goals.scm')) kind = 'goals_scm';
+            else if (lo.endsWith('_goalsat.txt')) kind = 'goalsat_txt';
+            else if (lo.endsWith('_sas.txt')) kind = 'sas_txt';
+            else if (lo.endsWith('_goals.txt')) kind = 'goals_txt';
             else if (lo.endsWith('.scm')) kind = 'scm';
             else if (lo.endsWith('_shapes.xhtml')) kind = 'shapes_xhtml';
             else if (lo.endsWith('.xhtml')) kind = 'xhtml';
-            else if (lo.includes('slice')) kind = 'slice';
+            else if ((lo.startsWith('slices/') || lo.includes('slice')) && lo.endsWith('.txt')) kind = 'slice';
+            else if (['makefile', 'cpsa4.mk', 'cpsa4prolog.pl', 'make4.hs'].includes(lo.split('/').pop())) kind = 'build';
             return { relative_path: subRel, name: e.file.name, size_bytes: e.file.size, kind, localFile: e.file };
           }).sort((a, b) => a.relative_path.localeCompare(b.relative_path));
 
@@ -1817,8 +1840,8 @@
               shapes_xhtml_url: shapesUrl,
               full_xhtml_url: fullUrl,
               verbatim_slice: sharedVerbatimSlice,
-              rfc_style_slice: rfcMeta.rfc_style_slice || '',
-              debloated_slice: rfcMeta.debloated_rfc_slice || '',
+              rfc_style_slice: sharedRfcStyleSlice,
+              debloated_slice: sharedDebloatedSlice,
               shapes_summary: {
                 total_realized_shapes: summary.shapes_count,
               },

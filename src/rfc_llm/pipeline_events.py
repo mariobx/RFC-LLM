@@ -12,7 +12,98 @@ __all__ = [
     "PipelineEvent",
     "PipelineEventBus",
     "GLOBAL_EVENT_BUS",
+    "resolve_proto_dir_from_trajectory",
+    "find_trajectory_in_proto_dir",
+    "find_events_jsonl",
+    "find_shapes_xhtml",
+    "find_verbatim_slice",
+    "find_debloated_slice",
+    "find_rfc_style_slice",
 ]
+
+
+def resolve_proto_dir_from_trajectory(traj_path: Path) -> Path:
+    """Returns `<proto>` for either `<proto>/metadata/<stem>_trajectory.json` or legacy `<proto>/<stem>_trajectory.json`."""
+    return traj_path.parent.parent if traj_path.parent.name == "metadata" else traj_path.parent
+
+
+def find_trajectory_in_proto_dir(proto_dir: Path) -> Optional[Path]:
+    """Locates `<stem>_trajectory.json` in `<proto>/metadata/` first, then `<proto>/`."""
+    for search_dir in (proto_dir / "metadata", proto_dir):
+        if search_dir.is_dir():
+            candidates = sorted(p for p in search_dir.glob("*_trajectory.json") if p.is_file())
+            if candidates:
+                return candidates[0]
+    return None
+
+
+def find_events_jsonl(proto_dir: Path) -> Optional[Path]:
+    """Locates `events.jsonl` in `<proto>/metadata/` first, then `<proto>/`."""
+    for candidate in (proto_dir / "metadata" / "events.jsonl", proto_dir / "events.jsonl"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def find_shapes_xhtml(proto_dir: Path) -> Optional[Path]:
+    """Locates `*_shapes.xhtml` in `<proto>/cpsa/` first, then `<proto>/`."""
+    for search_dir in (proto_dir / "cpsa", proto_dir):
+        if search_dir.is_dir():
+            candidates = sorted(p for p in search_dir.glob("*_shapes.xhtml") if p.is_file())
+            if candidates:
+                return candidates[0]
+    return None
+
+
+def find_verbatim_slice(proto_dir: Path) -> Optional[Path]:
+    """Locates the verbatim slice in `<proto>/slices/verbatim.txt`, legacy `verbatim_slice.txt`, or `*_slices/*__verbatim.txt`."""
+    for candidate in (proto_dir / "slices" / "verbatim.txt", proto_dir / "verbatim_slice.txt"):
+        if candidate.is_file():
+            return candidate
+    legacy_candidates = sorted(p for p in proto_dir.glob("*_slices/*__verbatim.txt") if p.is_file())
+    return legacy_candidates[0] if legacy_candidates else None
+
+
+def find_debloated_slice(proto_dir: Path) -> Optional[Path]:
+    """Locates the debloated slice in `<proto>/slices/debloated.txt`, legacy `*_slices/*__debloated.txt`, or `*__debloated.txt`."""
+    primary = proto_dir / "slices" / "debloated.txt"
+    if primary.is_file():
+        return primary
+    for pattern in ("*_slices/*__debloated.txt", "*__debloated.txt"):
+        candidates = sorted(p for p in proto_dir.glob(pattern) if p.is_file())
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def find_rfc_style_slice(proto_dir: Path) -> Optional[Path]:
+    """Locates the RFC-style slice in `<proto>/slices/rfc_style.txt`, legacy `*_slices/*__rfc_style.txt`, or `*__rfc_style.txt`."""
+    primary = proto_dir / "slices" / "rfc_style.txt"
+    if primary.is_file():
+        return primary
+    for pattern in ("*_slices/*__rfc_style.txt", "*__rfc_style.txt"):
+        candidates = sorted(p for p in proto_dir.glob(pattern) if p.is_file())
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def _find_protocol_scm(proto_dir: Path) -> Optional[Path]:
+    """Locates the protocol `.scm` file in `<proto>/cpsa/` first, then `<proto>/`, excluding `*_goals.scm`."""
+    for search_dir in (proto_dir / "cpsa", proto_dir):
+        if not search_dir.is_dir():
+            continue
+        non_goals = sorted(
+            p for p in search_dir.glob("*.scm") if p.is_file() and not p.name.endswith("_goals.scm")
+        )
+        if non_goals:
+            return non_goals[0]
+    for search_dir in (proto_dir / "cpsa", proto_dir):
+        if search_dir.is_dir():
+            any_scm = sorted(p for p in search_dir.glob("*.scm") if p.is_file())
+            if any_scm:
+                return any_scm[0]
+    return None
 
 
 class PipelineEvent(BaseModel):
@@ -130,8 +221,9 @@ class PipelineEventBus:
             self._current_rfc_id = rfc_id
 
             resolved_dir = rfc_dir.resolve()
-            resolved_dir.mkdir(parents=True, exist_ok=True)
-            jsonl_path = resolved_dir / "events.jsonl"
+            metadata_dir = resolved_dir / "metadata"
+            metadata_dir.mkdir(parents=True, exist_ok=True)
+            jsonl_path = metadata_dir / "events.jsonl"
             self._current_events_jsonl = jsonl_path
 
             tab_summary: Dict[str, Any] = {
@@ -362,7 +454,8 @@ class PipelineEventBus:
                     if (run_dir / "metadata_index.json").exists():
                         index_file = run_dir / "metadata_index.json"
                 elif resolved.name.endswith("_trajectory.json"):
-                    run_dir = resolved.parent.parent
+                    proto_dir = resolve_proto_dir_from_trajectory(resolved)
+                    run_dir = proto_dir.parent
                     self._run_root_dir = run_dir
                     self._csv_path = (run_dir / "pipeline_runs.csv").resolve()
                     self._ingest_trajectory_as_tab(resolved, explicit_index=1)
@@ -372,8 +465,14 @@ class PipelineEventBus:
                     index_file = resolved / "metadata_index.json"
                     run_dir = resolved
                 else:
-                    # Check if pointed directly at a single RFC output folder
-                    trajs = sorted(resolved.glob("*_trajectory.json"))
+                    # Check if pointed directly at a single RFC output folder (4-zone or legacy flat)
+                    meta_trajs = (
+                        sorted(p for p in (resolved / "metadata").glob("*_trajectory.json") if p.is_file())
+                        if (resolved / "metadata").is_dir()
+                        else []
+                    )
+                    flat_trajs = sorted(p for p in resolved.glob("*_trajectory.json") if p.is_file())
+                    trajs = meta_trajs or flat_trajs
                     if trajs:
                         self._run_root_dir = resolved.parent
                         self._csv_path = (resolved.parent / "pipeline_runs.csv").resolve()
@@ -443,17 +542,38 @@ class PipelineEventBus:
                     rfc_dir_path = Path(rfc_dir_str) if rfc_dir_str else None
                     if rfc_dir_path and not rfc_dir_path.exists() and (run_dir / rfc_dir_path.name).exists():
                         rfc_dir_path = run_dir / rfc_dir_path.name
+                    if rfc_dir_path and rfc_dir_path.name == "metadata" and rfc_dir_path.parent != run_dir:
+                        rfc_dir_path = rfc_dir_path.parent
                     if rfc_dir_path and rfc_dir_path.exists():
                         seen_dirs.add(str(rfc_dir_path.resolve()))
                     traj_path = Path(traj_str) if traj_str else None
-                    if traj_path and not traj_path.exists() and rfc_dir_path and (rfc_dir_path / traj_path.name).exists():
-                        traj_path = rfc_dir_path / traj_path.name
+                    if traj_path and not traj_path.exists():
+                        if rfc_dir_path:
+                            for cand in (
+                                rfc_dir_path / "metadata" / traj_path.name,
+                                rfc_dir_path / traj_path.name,
+                            ):
+                                if cand.is_file():
+                                    traj_path = cand
+                                    break
+                        else:
+                            inferred_proto_name = (
+                                traj_path.parent.parent.name
+                                if traj_path.parent.name == "metadata"
+                                else traj_path.parent.name
+                            )
+                            if inferred_proto_name:
+                                for cand in (
+                                    run_dir / inferred_proto_name / "metadata" / traj_path.name,
+                                    run_dir / inferred_proto_name / traj_path.name,
+                                ):
+                                    if cand.is_file():
+                                        traj_path = cand
+                                        break
                     if (not traj_path or not traj_path.exists()) and rfc_dir_path and rfc_dir_path.exists():
-                        candidates = sorted(rfc_dir_path.glob("*_trajectory.json"))
-                        if candidates:
-                            traj_path = candidates[0]
-
+                        traj_path = find_trajectory_in_proto_dir(rfc_dir_path)
                     if traj_path and traj_path.exists():
+                        seen_dirs.add(str(resolve_proto_dir_from_trajectory(traj_path).resolve()))
                         self._ingest_trajectory_as_tab(traj_path, fallback_entry=run_entry)
                     elif not is_live and rfc_dir_path and rfc_dir_path.exists():
                         self._ingest_folder_without_trajectory(rfc_dir_path, fallback_entry=run_entry)
@@ -463,17 +583,17 @@ class PipelineEventBus:
                 if run_dir.is_dir():
                     for child in sorted(run_dir.iterdir()):
                         if child.is_dir() and str(child.resolve()) not in seen_dirs:
-                            trajs = sorted(child.glob("*_trajectory.json"))
-                            if trajs:
-                                self._ingest_trajectory_as_tab(trajs[0])
+                            found_traj = find_trajectory_in_proto_dir(child)
+                            if found_traj:
+                                self._ingest_trajectory_as_tab(found_traj)
                             elif not is_live and any(child.iterdir()):
                                 self._ingest_folder_without_trajectory(child)
             elif run_dir.is_dir():
                 for child in sorted(run_dir.iterdir()):
                     if child.is_dir():
-                        trajs = sorted(child.glob("*_trajectory.json"))
-                        if trajs:
-                            self._ingest_trajectory_as_tab(trajs[0])
+                        found_traj = find_trajectory_in_proto_dir(child)
+                        if found_traj:
+                            self._ingest_trajectory_as_tab(found_traj)
 
             return self.get_tabs_overview()
 
@@ -490,7 +610,7 @@ class PipelineEventBus:
         except Exception:
             traj = {}
 
-        rfc_dir = traj_path.parent.resolve()
+        rfc_dir = resolve_proto_dir_from_trajectory(traj_path).resolve()
         meta = traj.get("rfc_metadata", {})
         s5 = traj.get("stage5_preflight_gate", {})
         s6 = traj.get("stage6_cpsa4_solver", {})
@@ -515,12 +635,12 @@ class PipelineEventBus:
         )
         duration_sec = float(traj.get("duration_seconds", 0.0))
 
-        scm_candidates = sorted(rfc_dir.glob("*.scm"))
-        scm_path = str(scm_candidates[0]) if scm_candidates else fallback_entry.get("scm_file")
-        shapes_candidates = sorted(rfc_dir.glob("*_shapes.xhtml"))
-        shapes_xhtml = str(shapes_candidates[0]) if shapes_candidates else None
-        slice_file = rfc_dir / "verbatim_slice.txt"
-        events_jsonl = rfc_dir / "events.jsonl"
+        scm_candidate = _find_protocol_scm(rfc_dir)
+        scm_path = str(scm_candidate) if scm_candidate else fallback_entry.get("scm_file")
+        shapes_candidate = find_shapes_xhtml(rfc_dir)
+        shapes_xhtml = str(shapes_candidate) if shapes_candidate else None
+        slice_file = find_verbatim_slice(rfc_dir)
+        events_jsonl = find_events_jsonl(rfc_dir)
 
         if solver_passed:
             status = "VERIFIED"
@@ -557,8 +677,8 @@ class PipelineEventBus:
             "cost_usd": cost_usd,
             "cost_telemetry": cost_tel,
             "rfc_dir": str(rfc_dir),
-            "events_jsonl": str(events_jsonl) if events_jsonl.exists() else None,
-            "slice_path": str(slice_file) if slice_file.exists() else None,
+            "events_jsonl": str(events_jsonl) if events_jsonl else None,
+            "slice_path": str(slice_file) if slice_file else None,
             "scm_path": scm_path,
             "trajectory_path": str(traj_path.resolve()),
             "shapes_xhtml": shapes_xhtml,
@@ -586,27 +706,27 @@ class PipelineEventBus:
         rfc_id = fallback_entry.get("rfc_id") or inferred_rfc
         proto_name = fallback_entry.get("protocol_name") or resolved_dir.name
 
-        scm_candidates = sorted(resolved_dir.glob("*.scm"))
-        shapes_candidates = sorted(resolved_dir.glob("*_shapes.xhtml"))
-        slice_file = resolved_dir / "verbatim_slice.txt"
-        events_jsonl = resolved_dir / "events.jsonl"
+        scm_candidate = _find_protocol_scm(resolved_dir)
+        shapes_candidate = find_shapes_xhtml(resolved_dir)
+        slice_file = find_verbatim_slice(resolved_dir)
+        events_jsonl = find_events_jsonl(resolved_dir)
 
         tab_summary = {
             "tab_index": tab_idx,
             "rfc_id": rfc_id,
             "protocol_name": proto_name,
             "rfc_title": proto_name,
-            "status": "VERIFIED" if shapes_candidates else "INTERRUPTED",
+            "status": "VERIFIED" if shapes_candidate else "INTERRUPTED",
             "quality_tier": fallback_entry.get("quality_tier") or "INCOMPLETE",
             "total_attempts": 0,
             "shapes_count": 0,
             "duration_seconds": 0.0,
             "rfc_dir": str(resolved_dir),
-            "events_jsonl": str(events_jsonl) if events_jsonl.exists() else None,
-            "slice_path": str(slice_file) if slice_file.exists() else None,
-            "scm_path": str(scm_candidates[0]) if scm_candidates else None,
+            "events_jsonl": str(events_jsonl) if events_jsonl else None,
+            "slice_path": str(slice_file) if slice_file else None,
+            "scm_path": str(scm_candidate) if scm_candidate else None,
             "trajectory_path": None,
-            "shapes_xhtml": str(shapes_candidates[0]) if shapes_candidates else None,
+            "shapes_xhtml": str(shapes_candidate) if shapes_candidate else None,
             "error_message": fallback_entry.get("error_message") or "Interrupted before trajectory export",
             "intake_rationale": fallback_entry.get("intake_rationale"),
             "security_findings": fallback_entry.get("security_findings") or {},

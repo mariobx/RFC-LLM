@@ -19,6 +19,13 @@ from urllib.parse import quote
 
 from aiohttp import web
 
+from rfc_llm.pipeline_events import (
+    find_debloated_slice,
+    find_rfc_style_slice,
+    find_shapes_xhtml,
+    find_verbatim_slice,
+    resolve_proto_dir_from_trajectory,
+)
 from rfc_llm.system_config import SYSTEM_CONFIG
 from rfc_llm.visualizer.server import _inject_xhtml_fragment_jump_script
 
@@ -62,8 +69,48 @@ def _make_item_id(protocol_dir: Path, stem: str, target_format: str = "scm") -> 
     return f"{safe_name}__{digest}"
 
 
+def _find_scm_in_proto_dir(proto_dir: Path, stem: str) -> Optional[Path]:
+    """Searches `<proto>/cpsa` then `<proto>` for `<stem>.scm` (or any non-goals `.scm`)."""
+    for search_dir in (proto_dir / "cpsa", proto_dir):
+        if not search_dir.is_dir():
+            continue
+        exact = search_dir / f"{stem}.scm"
+        if exact.is_file() and not exact.name.endswith("_goals.scm"):
+            return exact
+        non_goals = sorted(
+            p for p in search_dir.glob("*.scm") if p.is_file() and not p.name.endswith("_goals.scm")
+        )
+        if non_goals:
+            return non_goals[0]
+    for search_dir in (proto_dir / "cpsa", proto_dir):
+        if search_dir.is_dir():
+            any_scm = sorted(p for p in search_dir.glob("*.scm") if p.is_file())
+            if any_scm:
+                return any_scm[0]
+    return None
+
+
+def _find_metadata_companion(
+    proto_dir: Path,
+    filename: str,
+    think_path: Optional[Path] = None,
+) -> Optional[Path]:
+    """Searches `think_path.parent`, `<proto>/metadata`, then `<proto>` for a metadata/Phase 3 file."""
+    search_dirs: List[Path] = []
+    if think_path is not None:
+        search_dirs.append(think_path.parent)
+    for d in (proto_dir / "metadata", proto_dir):
+        if d not in search_dirs:
+            search_dirs.append(d)
+    for d in search_dirs:
+        cand = d / filename
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _classify_file_kind(rel_path: str) -> str:
-    lower = rel_path.lower()
+    lower = rel_path.lower().replace("\\", "/")
     if lower.endswith("_think.json") or lower.endswith("_think_json.json"):
         return "think"
     if lower.endswith("_train.txt"):
@@ -74,6 +121,14 @@ def _classify_file_kind(rel_path: str) -> str:
         return "spec_json"
     if lower.endswith("_trajectory.json"):
         return "trajectory"
+    if lower.endswith("_goals.scm"):
+        return "goals_scm"
+    if lower.endswith("_goalsat.txt"):
+        return "goalsat_txt"
+    if lower.endswith("_sas.txt"):
+        return "sas_txt"
+    if lower.endswith("_goals.txt"):
+        return "goals_txt"
     if lower.endswith(".scm"):
         return "scm"
     if lower.endswith("_shapes.xhtml"):
@@ -82,13 +137,14 @@ def _classify_file_kind(rel_path: str) -> str:
         return "xhtml"
     if lower.endswith("_shapes.txt"):
         return "shapes_txt"
-    if "slice" in lower and lower.endswith(".txt"):
+    if (lower.startswith("slices/") or "slice" in lower) and lower.endswith(".txt"):
         return "slice"
     if lower.endswith(".log") or lower.endswith("events.jsonl"):
         return "log"
     if lower.endswith(".json"):
         return "json"
-    if lower in ("makefile", "cpsa4.mk", "cpsa4prolog.pl", "make4.hs"):
+    name = lower.rsplit("/", 1)[-1]
+    if name in ("makefile", "cpsa4.mk", "cpsa4prolog.pl", "make4.hs"):
         return "build"
     return "other"
 
@@ -140,25 +196,25 @@ def scan_think_items(target_dirs: List[Path]) -> List[Dict[str, Any]]:
 
         if root.is_file():
             if root.name.endswith("_think.json") or root.name.endswith("_think_json.json"):
-                entry = _entry_for(root.parent)
+                entry = _entry_for(resolve_proto_dir_from_trajectory(root))
                 if root not in entry["thinks"]:
                     entry["thinks"].append(root)
             elif root.name.endswith("_trajectory.json"):
-                _entry_for(root.parent)["traj"] = root
+                _entry_for(resolve_proto_dir_from_trajectory(root))["traj"] = root
             continue
 
         for pattern in ("*_think.json", "*_think_json.json"):
             for think_path in sorted(root.rglob(pattern)):
                 if think_path.is_file():
                     resolved_tp = think_path.resolve()
-                    entry = _entry_for(resolved_tp.parent)
+                    entry = _entry_for(resolve_proto_dir_from_trajectory(resolved_tp))
                     if resolved_tp not in entry["thinks"]:
                         entry["thinks"].append(resolved_tp)
 
         for traj_path in sorted(root.rglob("*_trajectory.json")):
             if traj_path.is_file():
                 resolved_tr = traj_path.resolve()
-                entry = _entry_for(resolved_tr.parent)
+                entry = _entry_for(resolve_proto_dir_from_trajectory(resolved_tr))
                 if entry["traj"] is None:
                     entry["traj"] = resolved_tr
 
@@ -174,14 +230,14 @@ def scan_think_items(target_dirs: List[Path]) -> List[Dict[str, Any]]:
             cur_traj = traj_path
             if think_path and not cur_traj:
                 stem_guess = re.sub(r"_think(?:_json)?$", "", think_path.stem)
-                cand_traj = proto_dir / f"{stem_guess}_trajectory.json"
-                if cand_traj.exists():
+                cand_traj = _find_metadata_companion(proto_dir, f"{stem_guess}_trajectory.json", think_path=think_path)
+                if cand_traj:
                     cur_traj = cand_traj
             elif cur_traj and not think_path:
                 stem_guess = re.sub(r"_trajectory$", "", cur_traj.stem)
                 for cand_name in (f"{stem_guess}_think.json", f"{stem_guess}_think_json.json"):
-                    cand_think = proto_dir / cand_name
-                    if cand_think.exists():
+                    cand_think = _find_metadata_companion(proto_dir, cand_name, think_path=cur_traj)
+                    if cand_think:
                         think_path = cand_think
                         break
 
@@ -225,11 +281,13 @@ def scan_think_items(target_dirs: List[Path]) -> List[Dict[str, Any]]:
             thinking_block = think_data.get("thinking_block") or ""
             dpo_pairs = think_data.get("dpo_contrastive_pairs") or []
 
-            scm_candidate = proto_dir / f"{stem}.scm"
-            if not scm_candidate.exists():
-                scm_candidate = next(iter(sorted(proto_dir.glob("*.scm"))), None)
-            spec_json_candidate = proto_dir / (think_data.get("target_json_file") or f"{stem}_spec.json")
-            shapes_xhtml = next(iter(sorted(proto_dir.glob("*_shapes.xhtml"))), None)
+            scm_candidate = _find_scm_in_proto_dir(proto_dir, stem)
+            spec_json_candidate = _find_metadata_companion(
+                proto_dir,
+                think_data.get("target_json_file") or f"{stem}_spec.json",
+                think_path=think_path,
+            )
+            shapes_xhtml = find_shapes_xhtml(proto_dir)
 
             sec_findings = _extract_security_findings(traj_data)
 
@@ -244,7 +302,7 @@ def scan_think_items(target_dirs: List[Path]) -> List[Dict[str, Any]]:
                 "think_path": str(think_path) if think_path else None,
                 "trajectory_path": str(cur_traj) if cur_traj else None,
                 "scm_path": str(scm_candidate) if (scm_candidate and scm_candidate.exists()) else None,
-                "target_json_path": str(spec_json_candidate) if spec_json_candidate.exists() else None,
+                "target_json_path": str(spec_json_candidate) if (spec_json_candidate and spec_json_candidate.exists()) else None,
                 "shapes_xhtml_path": str(shapes_xhtml) if shapes_xhtml else None,
                 "rfc_id": rfc_id,
                 "rfc_title": rfc_title,
@@ -313,21 +371,34 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
         )
         scm_filename = think_data.get("target_scm_file") or f"{summary.get('stem', 'protocol')}.scm"
 
-    # Extract spec slice (verbatim, rfc_style, debloated)
+    # Extract spec slice (verbatim, rfc_style, debloated) from metadata or 4-zone slices/ / legacy paths
     rfc_meta = traj_data.get("rfc_metadata", {})
     verbatim_slice = rfc_meta.get("verbatim_rfc_slice") or ""
-    if not verbatim_slice and (proto_dir / "verbatim_slice.txt").exists():
-        verbatim_slice = (proto_dir / "verbatim_slice.txt").read_text(encoding="utf-8", errors="ignore")
+    if not verbatim_slice:
+        verb_path = find_verbatim_slice(proto_dir)
+        if verb_path:
+            verbatim_slice = verb_path.read_text(encoding="utf-8", errors="ignore")
     rfc_style_slice = rfc_meta.get("rfc_style_slice") or ""
+    if not rfc_style_slice:
+        style_path = find_rfc_style_slice(proto_dir)
+        if style_path:
+            rfc_style_slice = style_path.read_text(encoding="utf-8", errors="ignore")
     debloated_slice = rfc_meta.get("debloated_rfc_slice") or ""
+    if not debloated_slice:
+        deb_path = find_debloated_slice(proto_dir)
+        if deb_path:
+            debloated_slice = deb_path.read_text(encoding="utf-8", errors="ignore")
 
-    # Locate XHTML files
+    # Locate XHTML files in cpsa/ first, then proto_dir
     shapes_xhtml_path: Optional[Path] = None
     full_xhtml_path: Optional[Path] = None
-    if proto_dir.exists():
-        for xh in sorted(proto_dir.glob("*.xhtml")):
+    for search_dir in (proto_dir / "cpsa", proto_dir):
+        if not search_dir.is_dir():
+            continue
+        for xh in sorted(search_dir.glob("*.xhtml")):
             if xh.name.endswith("_shapes.xhtml"):
-                shapes_xhtml_path = xh
+                if shapes_xhtml_path is None:
+                    shapes_xhtml_path = xh
             elif full_xhtml_path is None:
                 full_xhtml_path = xh
 
@@ -357,16 +428,18 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
     stem = summary.get("stem", "")
     target_format = str(think_data.get("target_format") or summary.get("target_format") or "scm").lower()
     is_inplace_json_file = bool(think_path and think_path.name.endswith("_think_json.json"))
-    train_txt_path = proto_dir / (f"{stem}_json_train.txt" if is_inplace_json_file else f"{stem}_train.txt")
+    train_txt_name = f"{stem}_json_train.txt" if is_inplace_json_file else f"{stem}_train.txt"
+    train_txt_path = _find_metadata_companion(proto_dir, train_txt_name, think_path=think_path)
     training_file_text = (
         train_txt_path.read_text(encoding="utf-8", errors="ignore")
-        if train_txt_path.exists()
+        if train_txt_path
         else (_render_chatml_training_text(sft_msgs) if sft_msgs else "")
     )
-    sft_jsonl_path = proto_dir / (f"{stem}_json_sft.jsonl" if is_inplace_json_file else f"{stem}_sft.jsonl")
+    sft_jsonl_name = f"{stem}_json_sft.jsonl" if is_inplace_json_file else f"{stem}_sft.jsonl"
+    sft_jsonl_path = _find_metadata_companion(proto_dir, sft_jsonl_name, think_path=think_path)
     sft_jsonl_line = (
         sft_jsonl_path.read_text(encoding="utf-8", errors="ignore").strip()
-        if sft_jsonl_path.exists()
+        if sft_jsonl_path
         else (
             json.dumps({
                 "run_id": think_data.get("run_id") or "",
@@ -386,7 +459,11 @@ def hydrate_think_item(summary: Dict[str, Any]) -> Dict[str, Any]:
     assistant_target_text = sft_msgs[2].get("content", "") if len(sft_msgs) >= 3 else ""
 
     target_json_filename = think_data.get("target_json_file") or f"{stem}_spec.json"
-    target_json_path = Path(summary["target_json_path"]) if summary.get("target_json_path") else (proto_dir / target_json_filename)
+    target_json_path = (
+        Path(summary["target_json_path"])
+        if summary.get("target_json_path")
+        else _find_metadata_companion(proto_dir, target_json_filename, think_path=think_path)
+    )
     target_json_code = ""
     if target_json_path and target_json_path.exists():
         target_json_code = target_json_path.read_text(encoding="utf-8", errors="ignore").strip()

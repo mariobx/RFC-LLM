@@ -604,6 +604,7 @@ def _run_mitre_solver_self_healing_loop(
     repair_reasoning_effort: Optional[str] = None,
     global_reasoning_effort: Optional[str] = None,
     baseline_ast: Optional[CPSAProtocolSpecification] = None,
+    security_goals_dir: Optional[Path] = None,
 ) -> Tuple[CPSAProtocolSpecification, Path, Optional[CPSABuildArtifacts], int, Optional[str], dict]:
     """Executes Stage 6 CPSA Compilation and shape realization with cycle-aware RAG self-healing."""
     stage6_start = time.monotonic()
@@ -666,6 +667,7 @@ def _run_mitre_solver_self_healing_loop(
                 target_output_dir,
                 timeout_seconds=effective_cpsa_timeout,
                 spec_security_goals=protocol_ast.spec_security_goals,
+                security_goals_dir=security_goals_dir,
             )
             if artifacts.winning_herald_options:
                 protocol_ast.herald_options = list(artifacts.winning_herald_options)
@@ -954,6 +956,11 @@ def run_rfc_translation_pipeline(
         effective_run_root = run_root_dir or (SYSTEM_CONFIG.DEFAULT_OUTPUT_DIR / f"run_{run_ts}")
         target_output_dir = effective_run_root / rfc_file_path.stem.lower()
 
+    cpsa_dir = target_output_dir / "cpsa"
+    security_goals_dir = target_output_dir / "security_goals"
+    slices_dir = target_output_dir / "slices"
+    metadata_dir = target_output_dir / "metadata"
+
     # Configure console/global logger first; defer creating per-RFC output directory and run.log
     # until the RFC passes Stage 1a/1c eligibility so batch runs don't create 9,400+ empty folders.
     configure_pipeline_logging(run_log_file=None)
@@ -1067,30 +1074,51 @@ def run_rfc_translation_pipeline(
     with open(rfc_file_path, "r", encoding="utf-8", errors="ignore") as rfc_file:
         raw_rfc_text = rfc_file.read()
 
-    slice_file = target_output_dir / "verbatim_slice.txt"
-    intake_checkpoint_file = target_output_dir / "intake_checkpoint.json"
-    initial_ast_path = target_output_dir / "initial_ast.json"
-    has_completed_trajectory = target_output_dir.exists() and any(target_output_dir.glob("*_trajectory.json"))
+    slice_file = slices_dir / "verbatim.txt"
+    intake_checkpoint_file = metadata_dir / "intake_checkpoint.json"
+    initial_ast_path = metadata_dir / "initial_ast.json"
+    legacy_slice_file = target_output_dir / "verbatim_slice.txt"
+    legacy_intake_checkpoint_file = target_output_dir / "intake_checkpoint.json"
+    legacy_initial_ast_path = target_output_dir / "initial_ast.json"
+    resume_slice_file = (
+        slice_file
+        if (slice_file.exists() and slice_file.stat().st_size > 0)
+        else legacy_slice_file
+    )
+    resume_intake_checkpoint_file = (
+        intake_checkpoint_file
+        if intake_checkpoint_file.exists()
+        else legacy_intake_checkpoint_file
+    )
+    resume_initial_ast_path = (
+        initial_ast_path
+        if (initial_ast_path.exists() and initial_ast_path.stat().st_size > 0)
+        else legacy_initial_ast_path
+    )
+    has_completed_trajectory = (
+        (metadata_dir.exists() and any(metadata_dir.glob("*_trajectory.json")))
+        or (target_output_dir.exists() and any(target_output_dir.glob("*_trajectory.json")))
+    )
     stage1_start = time.monotonic()
     can_resume_stage1 = (
         resume_checkpoint
         and not has_completed_trajectory
-        and slice_file.exists()
-        and slice_file.stat().st_size > 0
-        and (intake_checkpoint_file.exists() or initial_ast_path.exists())
+        and resume_slice_file.exists()
+        and resume_slice_file.stat().st_size > 0
+        and (resume_intake_checkpoint_file.exists() or resume_initial_ast_path.exists())
     )
 
     if can_resume_stage1:
         header_filter_result = filter_rfc_header(raw_rfc_text)
         ckpt_data: dict = {}
-        if intake_checkpoint_file.exists():
+        if resume_intake_checkpoint_file.exists():
             try:
-                ckpt_data = json.loads(intake_checkpoint_file.read_text(encoding="utf-8"))
+                ckpt_data = json.loads(resume_intake_checkpoint_file.read_text(encoding="utf-8"))
             except Exception:
                 ckpt_data = {}
-        elif initial_ast_path.exists():
+        elif resume_initial_ast_path.exists():
             try:
-                ast_peek = json.loads(initial_ast_path.read_text(encoding="utf-8"))
+                ast_peek = json.loads(resume_initial_ast_path.read_text(encoding="utf-8"))
                 ckpt_data = {"final_protocol_name": ast_peek.get("protocol_name")}
             except Exception:
                 ckpt_data = {}
@@ -1103,7 +1131,7 @@ def run_rfc_translation_pipeline(
         intake_rationale = ckpt_data.get("intake_rationale") or "Resumed from Stage 1/2 on-disk checkpoint."
         eligible_rationale_msg = f"Eligible: {intake_rationale}" if intake_rationale else None
         target_sections = list(ckpt_data.get("target_sections") or [])
-        verbatim_slice = slice_file.read_text(encoding="utf-8", errors="ignore")
+        verbatim_slice = resume_slice_file.read_text(encoding="utf-8", errors="ignore")
         slice_lines_count = len(verbatim_slice.splitlines())
 
         target_output_dir.mkdir(parents=True, exist_ok=True)
@@ -1130,12 +1158,12 @@ def run_rfc_translation_pipeline(
             rfc_id=rfc_number_str,
             tab_index=tab_index,
         )
-        GLOBAL_EVENT_BUS.update_accepted_tab(tab_index, slice_path=str(slice_file))
+        GLOBAL_EVENT_BUS.update_accepted_tab(tab_index, slice_path=str(resume_slice_file))
         GLOBAL_EVENT_BUS.emit(
             "slice_ready",
             sections=target_sections,
             line_count=slice_lines_count,
-            slice_path=str(slice_file),
+            slice_path=str(resume_slice_file),
         )
     else:
         # -------------------------------------------------------------------------
@@ -1374,6 +1402,8 @@ def run_rfc_translation_pipeline(
                 shapes_txt_path=None,
                 solver_passed=False,
                 intake_rationale=intake_rationale,
+                metadata_dir=metadata_dir,
+                security_goals_dir=security_goals_dir,
             )
             update_run_metadata_index(
                 run_root_dir=effective_run_root,
@@ -1437,10 +1467,12 @@ def run_rfc_translation_pipeline(
 
         slice_lines_count = len(verbatim_slice.splitlines())
 
+        slices_dir.mkdir(parents=True, exist_ok=True)
         with open(slice_file, "w", encoding="utf-8") as slice_handle:
             slice_handle.write(verbatim_slice)
 
         try:
+            metadata_dir.mkdir(parents=True, exist_ok=True)
             intake_checkpoint_file.write_text(
                 json.dumps(
                     {
@@ -1472,16 +1504,14 @@ def run_rfc_translation_pipeline(
     # -------------------------------------------------------------------------
     paired_stem = sanitize_paired_stem(rfc_file_path.stem)
     is_non_rfc_doc = not bool(re.search(r"Request for Comments:\s*#?\d+", raw_rfc_text[:3000], re.IGNORECASE))
-    run_slices_dir = target_output_dir / f"{paired_stem}_slices"
-    run_slices_dir.mkdir(parents=True, exist_ok=True)
-    paired_verbatim_file = run_slices_dir / f"{paired_stem}__verbatim.txt"
-    paired_debloated_file = run_slices_dir / f"{paired_stem}__debloated.txt"
-    paired_verbatim_file.write_text(verbatim_slice, encoding="utf-8")
+    slices_dir.mkdir(parents=True, exist_ok=True)
+    if not slice_file.exists() or slice_file.stat().st_size == 0:
+        slice_file.write_text(verbatim_slice, encoding="utf-8")
 
     debloated_slice, debloat_stats = debloat_protocol_slice(verbatim_slice, is_non_rfc=is_non_rfc_doc)
     if not debloated_slice.strip():
         debloated_slice = verbatim_slice
-    paired_debloated_file.write_text(debloated_slice, encoding="utf-8")
+    (slices_dir / "debloated.txt").write_text(debloated_slice, encoding="utf-8")
     logger.info(
         "Zero-cost programmatic de-bloating (%s): %d -> %d chars (saved %.1f%%)",
         paired_stem,
@@ -1514,7 +1544,7 @@ def run_rfc_translation_pipeline(
                 modeling_slice = build_paired_modeling_context(rfc_style_slice, debloated_slice)
                 logger.info(
                     "Using fidelity-verified --rfc-style + verbatim paired context (%s, %d + %d chars, recall=%.0f%%, cache_hit=%s)",
-                    distill_meta.get("run_rfc_style_path") or f"{paired_stem}__rfc_style.txt",
+                    distill_meta.get("run_rfc_style_path") or "slices/rfc_style.txt",
                     len(rfc_style_slice),
                     len(debloated_slice),
                     float((rfc_style_fidelity_audit or {}).get("crypto_token_recall", 1.0)) * 100.0,
@@ -1568,10 +1598,10 @@ def run_rfc_translation_pipeline(
         model=active_extraction_model,
     )
     try:
-        if resume_checkpoint and not has_completed_trajectory and initial_ast_path.exists() and initial_ast_path.stat().st_size > 0:
+        if resume_checkpoint and not has_completed_trajectory and resume_initial_ast_path.exists() and resume_initial_ast_path.stat().st_size > 0:
             stage2_resumed = True
             protocol_ast = CPSAProtocolSpecification.model_validate_json(
-                initial_ast_path.read_text(encoding="utf-8")
+                resume_initial_ast_path.read_text(encoding="utf-8")
             )
             constrained_protocol_extractor.LAST_EXTRACTION_METADATA = {
                 "schema_self_correction_triggered": False,
@@ -1579,7 +1609,7 @@ def run_rfc_translation_pipeline(
             }
             logger.info(
                 "Resumed Stage 2 AST from checkpoint (%s): %d roles, %d skeletons",
-                initial_ast_path,
+                resume_initial_ast_path,
                 len(protocol_ast.roles),
                 len(protocol_ast.skeletons),
             )
@@ -1596,6 +1626,7 @@ def run_rfc_translation_pipeline(
                 force=force,
             )
             # Immediately persist Stage 2 AST checkpoint to disk before Stage 3 (cpsa4json) runs
+            metadata_dir.mkdir(parents=True, exist_ok=True)
             initial_ast_path.write_text(protocol_ast.model_dump_json(indent=2), encoding="utf-8")
         conf_channels_count = sum(len(r.confidential_channels) for r in protocol_ast.roles) + sum(
             len(s.confidential_channels) for s in protocol_ast.skeletons
@@ -1675,6 +1706,8 @@ def run_rfc_translation_pipeline(
             debloated_slice=debloated_slice,
             rfc_style_slice=rfc_style_slice,
             paired_stem=paired_stem,
+            metadata_dir=metadata_dir,
+            security_goals_dir=security_goals_dir,
         )
         update_run_metadata_index(
             run_root_dir=effective_run_root,
@@ -1874,7 +1907,8 @@ def run_rfc_translation_pipeline(
         model="cpsa_scheme_emitter.py",
     )
     try:
-        scm_path = emit_cpsa_scheme(protocol_ast, target_output_dir)
+        cpsa_dir.mkdir(parents=True, exist_ok=True)
+        scm_path = emit_cpsa_scheme(protocol_ast, cpsa_dir)
         stage2_record["initial_scm"] = _read_scm_safe(scm_path)
         log_structured_event(
             logger,
@@ -1898,7 +1932,7 @@ def run_rfc_translation_pipeline(
         protocol_ast, scm_path, roletran_result, stage5_record = _run_roletran_self_healing_loop(
             protocol_ast=protocol_ast,
             scm_path=scm_path,
-            target_output_dir=target_output_dir,
+            target_output_dir=cpsa_dir,
             verbatim_slice=modeling_slice,
             repair_model_override=repair_override,
             query_model_override=query_model,
@@ -1920,7 +1954,7 @@ def run_rfc_translation_pipeline(
         protocol_ast, scm_path, artifacts, build_attempt, last_build_error, stage6_record = _run_mitre_solver_self_healing_loop(
             protocol_ast=protocol_ast,
             scm_path=scm_path,
-            target_output_dir=target_output_dir,
+            target_output_dir=cpsa_dir,
             verbatim_slice=modeling_slice,
             roletran_result=roletran_result,
             repair_model_override=repair_override,
@@ -1937,6 +1971,7 @@ def run_rfc_translation_pipeline(
             repair_reasoning_effort=repair_cfg.reasoning_effort if repair_cfg else repair_reasoning_effort,
             global_reasoning_effort=global_reasoning_effort,
             baseline_ast=initial_stage2_ast_baseline,
+            security_goals_dir=security_goals_dir,
         )
     except Exception as downstream_exc:
         last_build_error = f"Stage 3-6 toolchain error: {downstream_exc}"
@@ -1945,8 +1980,8 @@ def run_rfc_translation_pipeline(
 
     elapsed = time.time() - start_time
     stem = scm_path.stem if scm_path is not None else sanitize_protocol_stem(protocol_ast.protocol_name or final_protocol_name)
-    trace_txt_candidate = artifacts.trace_txt_path if artifacts else (target_output_dir / f"{stem}.txt")
-    shapes_txt_candidate = artifacts.shapes_txt_path if artifacts else (target_output_dir / f"{stem}_shapes.txt")
+    trace_txt_candidate = artifacts.trace_txt_path if artifacts else (cpsa_dir / f"{stem}.txt")
+    shapes_txt_candidate = artifacts.shapes_txt_path if artifacts else (cpsa_dir / f"{stem}_shapes.txt")
 
     trajectory_path = write_trajectory_metadata_bundle(
         output_dir=target_output_dir,
@@ -1972,6 +2007,8 @@ def run_rfc_translation_pipeline(
         goal_verification=artifacts.goal_verification if artifacts else None,
         rfc_style_fidelity_audit=rfc_style_fidelity_audit,
         sas_report=artifacts.sas_report if artifacts else None,
+        metadata_dir=metadata_dir,
+        security_goals_dir=security_goals_dir,
     )
 
     quality_tier = "REJECTED"

@@ -40,8 +40,8 @@ def test_sequential_tab_numbering_and_filtered_separation(tmp_path: Path):
     assert tab1 == 1
     bus.update_accepted_tab(tab1, status="VERIFIED", quality_tier="SILVER", shapes_count=2, total_attempts=5)
 
-    # Verify events.jsonl was flushed and bulky `ast` object was stripped
-    jsonl_lines = (rfc2_dir / "events.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    # Verify events.jsonl was flushed into metadata/ and bulky `ast` object was stripped
+    jsonl_lines = (rfc2_dir / "metadata" / "events.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(jsonl_lines) >= 2
     parsed_events = [json.loads(line) for line in jsonl_lines]
     ast_evts = [e for e in parsed_events if e["event_type"] == "ast_generated"]

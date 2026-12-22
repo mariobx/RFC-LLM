@@ -398,6 +398,26 @@ def _format_standard_dossier(
     return "\n".join(header)
 
 
+def _build_split_file_prefix(org: str, doc_id_base: str) -> str:
+    org_tok = sanitize_filename_token(org, 18)
+    doc_tok = sanitize_filename_token(doc_id_base, 40)
+    if doc_tok == org_tok or doc_tok.startswith(f"{org_tok}_"):
+        return doc_tok
+    return f"{org_tok}_{doc_tok}"
+
+
+def _build_split_doc_id(org: str, doc_id_base: str, suffix: Optional[str] = None) -> str:
+    org_clean = (org or "").strip()
+    doc_clean = (doc_id_base or "").strip()
+    org_tok = sanitize_filename_token(org_clean, 18)
+    doc_tok = sanitize_filename_token(doc_clean, 40)
+    if doc_tok == org_tok or doc_tok.startswith(f"{org_tok}_"):
+        base_id = doc_clean
+    else:
+        base_id = f"{org_clean}-{doc_clean}" if org_clean else doc_clean
+    return f"{base_id}-{suffix}" if suffix else base_id
+
+
 def _deterministic_split_single_doc(
     doc_path: Path,
     out_dir: Path,
@@ -466,7 +486,7 @@ def _deterministic_split_single_doc(
 
     emitted: List[Dict[str, str]] = []
     out_dir.mkdir(parents=True, exist_ok=True)
-    file_prefix = f"{sanitize_filename_token(org, 18)}_{sanitize_filename_token(doc_id_base, 40)}"
+    file_prefix = _build_split_file_prefix(org, doc_id_base)
 
     # If the document is already a focused single-protocol spec (or <= 950 lines and <= 1 bundle) -> emit 1 dossier
     if len(lines) <= 950 or len(candidate_bundles) <= 1:
@@ -496,8 +516,9 @@ def _deterministic_split_single_doc(
         toc_lines = [f"{e.section_id}  {e.title}" for e in toc_entries] or ["1.  Specification"]
         out_name = f"{file_prefix}.txt"
         out_path = out_dir / out_name
+        doc_id = _build_split_doc_id(org, doc_id_base)
         dossier = _format_standard_dossier(
-            doc_id=f"{org}-{doc_id_base}",
+            doc_id=doc_id,
             org=org,
             source_doc_name=doc_path.name,
             proto_title=proto_title,
@@ -511,7 +532,7 @@ def _deterministic_split_single_doc(
             "filename": out_name,
             "path": str(out_path),
             "org": org,
-            "doc_id": f"{org}-{doc_id_base}",
+            "doc_id": doc_id,
             "protocol_title": proto_title,
             "source_sections": ";".join(sel_secs),
             "chars": str(len(dossier)),
@@ -542,8 +563,9 @@ def _deterministic_split_single_doc(
             out_name = f"{file_prefix}__{idx_b:02d}_{p_slug}.txt"
             out_path = out_dir / out_name
 
+        doc_id = _build_split_doc_id(org, doc_id_base, suffix=p_slug[:24])
         dossier = _format_standard_dossier(
-            doc_id=f"{org}-{doc_id_base}-{p_slug[:24]}",
+            doc_id=doc_id,
             org=org,
             source_doc_name=doc_path.name,
             proto_title=p_title[:140],
@@ -557,7 +579,7 @@ def _deterministic_split_single_doc(
             "filename": out_name,
             "path": str(out_path),
             "org": org,
-            "doc_id": f"{org}-{doc_id_base}-{p_slug[:24]}",
+            "doc_id": doc_id,
             "protocol_title": p_title[:140],
             "source_sections": ";".join(sec_ids),
             "chars": str(len(dossier)),
@@ -618,7 +640,7 @@ def _llm_split_single_doc(
         return _deterministic_split_single_doc(doc_path, out_dir)
 
     org, doc_id_base = _infer_org_and_doc_id(doc_path, raw_text)
-    file_prefix = f"{sanitize_filename_token(org, 18)}_{sanitize_filename_token(doc_id_base, 40)}"
+    file_prefix = _build_split_file_prefix(org, doc_id_base)
     out_dir.mkdir(parents=True, exist_ok=True)
     toc_map = {e.section_id: e.title for e in toc_entries}
     emitted: List[Dict[str, str]] = []
@@ -632,8 +654,9 @@ def _llm_split_single_doc(
         p_slug = sanitize_filename_token(b.protocol_slug, max_len=48)
         out_name = f"{file_prefix}__{p_slug}.txt"
         out_path = out_dir / out_name
+        doc_id = _build_split_doc_id(org, doc_id_base, suffix=p_slug[:24])
         dossier = _format_standard_dossier(
-            doc_id=f"{org}-{doc_id_base}-{p_slug[:24]}",
+            doc_id=doc_id,
             org=org,
             source_doc_name=doc_path.name,
             proto_title=b.protocol_title[:140],
@@ -647,7 +670,7 @@ def _llm_split_single_doc(
             "filename": out_name,
             "path": str(out_path),
             "org": org,
-            "doc_id": f"{org}-{doc_id_base}-{p_slug[:24]}",
+            "doc_id": doc_id,
             "protocol_title": b.protocol_title[:140],
             "source_sections": ";".join(b.section_ids),
             "chars": str(len(dossier)),

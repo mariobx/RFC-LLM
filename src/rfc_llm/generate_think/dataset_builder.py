@@ -57,6 +57,7 @@ __all__ = [
     "materialize_protocol_bundle",
     "_deduplicate_cpsa_term_schema",
     "_build_sft_and_dpo_records",
+    "_proto_dir_for_trajectory",
     "_resolve_index_trajectory_path",
     "_normalize_protocol_dedup_key",
     "_candidate_quality_score",
@@ -640,9 +641,16 @@ def _build_sft_and_dpo_records(
     return sft_messages, dpo_pairs
 
 
+def _proto_dir_for_trajectory(traj_path: Path) -> Path:
+    """Returns `<proto>` for either 4-zone (`<proto>/metadata/<stem>_trajectory.json`)
+    or legacy flat (`<proto>/<stem>_trajectory.json`) layout.
+    """
+    return traj_path.parent.parent if traj_path.parent.name == "metadata" else traj_path.parent
+
+
 def _resolve_index_trajectory_path(raw_path: str, index_dir: Path) -> Optional[Path]:
     """Resolves a trajectory path from `metadata_index.json`, falling back to local
-    relative remapping when runs were copied from another machine (e.g. `/home/user/...`).
+    relative remapping for both 4-zone and legacy flat layouts when runs were copied across machines.
     """
     if not raw_path:
         return None
@@ -650,13 +658,16 @@ def _resolve_index_trajectory_path(raw_path: str, index_dir: Path) -> Optional[P
     if direct.exists() and direct.is_file():
         return direct.resolve()
 
-    # Fallback 1: <index_dir>/<protocol_folder>/<stem>_trajectory.json
-    if direct.parent.name and direct.name:
-        remapped_nested = index_dir / direct.parent.name / direct.name
-        if remapped_nested.exists() and remapped_nested.is_file():
-            return remapped_nested.resolve()
+    proto_dir_name = direct.parent.parent.name if direct.parent.name == "metadata" else direct.parent.name
+    if proto_dir_name and direct.name:
+        for candidate in (
+            index_dir / proto_dir_name / "metadata" / direct.name,
+            index_dir / proto_dir_name / direct.name,
+        ):
+            if candidate.exists() and candidate.is_file():
+                return candidate.resolve()
 
-    # Fallback 2: <index_dir>/<stem>_trajectory.json
+    # Fallback: <index_dir>/<stem>_trajectory.json
     if direct.name:
         remapped_flat = index_dir / direct.name
         if remapped_flat.exists() and remapped_flat.is_file():
@@ -671,7 +682,8 @@ def _normalize_protocol_dedup_key(traj_data: Dict[str, Any], traj_path: Path) ->
     rfc_id = str(rfc_meta.get("rfc_id") or "").strip()
     if rfc_id and rfc_id.lower() not in ("unknown rfc", "unknown", "none"):
         return re.sub(r"[\s_-]+", "_", rfc_id.lower()).strip("_")
-    return re.sub(r"[\s_-]+", "_", traj_path.parent.name.lower()).strip("_")
+    proto_dir = _proto_dir_for_trajectory(traj_path)
+    return re.sub(r"[\s_-]+", "_", proto_dir.name.lower()).strip("_")
 
 
 def _candidate_quality_score(traj_data: Dict[str, Any]) -> Tuple[int, int, int]:
@@ -734,7 +746,8 @@ def discover_trajectories(
                 for disk_traj in sorted(root.rglob("*_trajectory.json")):
                     _add_candidate(disk_traj, root)
             elif target.name.endswith("_trajectory.json"):
-                _add_candidate(target, target.parent.parent)
+                proto_dir = _proto_dir_for_trajectory(target)
+                _add_candidate(target, proto_dir.parent)
             else:
                 raise ValueError(
                     f"Unsupported file target: {target}. Provide a *_trajectory.json or metadata_index.json."
@@ -755,9 +768,15 @@ def discover_trajectories(
                 for disk_traj in sorted(root.rglob("*_trajectory.json")):
                     _add_candidate(disk_traj, root)
             else:
-                direct_trajs = sorted(target.glob("*_trajectory.json"))
+                meta_trajs = (
+                    sorted(p for p in (target / "metadata").glob("*_trajectory.json") if p.is_file())
+                    if (target / "metadata").is_dir()
+                    else []
+                )
+                flat_trajs = sorted(p for p in target.glob("*_trajectory.json") if p.is_file())
+                direct_trajs = meta_trajs or flat_trajs
                 if direct_trajs:
-                    # Single protocol directory
+                    # Single protocol directory (4-zone or legacy flat)
                     inferred_root = (
                         target.parent
                         if (target.parent / "metadata_index.json").exists()
@@ -862,7 +881,7 @@ def update_metadata_index_with_think_file(
 
     think_abs = str(think_json_path.resolve())
     traj_abs = str(trajectory_json_path.resolve())
-    traj_rel_sig = (trajectory_json_path.parent.name, trajectory_json_path.name)
+    traj_rel_sig = (_proto_dir_for_trajectory(trajectory_json_path).name, trajectory_json_path.name)
 
     if think_abs not in index_data[list_key]:
         index_data[list_key].append(think_abs)
@@ -870,9 +889,12 @@ def update_metadata_index_with_think_file(
     for run_entry in index_data.get("runs", []):
         entry_meta = run_entry.get("metadata_json_file") or ""
         entry_path = Path(entry_meta) if entry_meta else None
-        if entry_meta == traj_abs or (
-            entry_path is not None and (entry_path.parent.name, entry_path.name) == traj_rel_sig
-        ):
+        entry_sig = (
+            (_proto_dir_for_trajectory(entry_path).name, entry_path.name)
+            if entry_path is not None
+            else None
+        )
+        if entry_meta == traj_abs or entry_sig == traj_rel_sig:
             run_entry[entry_key] = think_abs
 
     index_path.write_text(json.dumps(index_data, indent=2), encoding="utf-8")
@@ -909,19 +931,33 @@ def materialize_protocol_bundle(
         "_json_sft.jsonl",
     )
 
+    def _should_skip_phase3_file(filename: str) -> bool:
+        if not filename.endswith(_phase3_suffixes):
+            return False
+        # Do not blindly copy pre-existing Phase 3 outputs from a different format
+        if fmt == "json":
+            return True
+        return filename.endswith(("_think_json.json", "_json_train.txt", "_json_sft.jsonl"))
+
     if dest_dir != rfc_dir:
         for item in rfc_dir.iterdir():
             if item.name == ".git":
                 continue
-            if item.is_file() and item.name.endswith(_phase3_suffixes):
-                # Do not blindly copy pre-existing Phase 3 outputs from a different format
-                if fmt == "json":
-                    continue
-                if item.name.endswith(("_think_json.json", "_json_train.txt", "_json_sft.jsonl")):
-                    continue
+            if item.is_file() and _should_skip_phase3_file(item.name):
+                continue
             target_item = dest_dir / item.name
             if item.is_dir():
-                shutil.copytree(item, target_item, dirs_exist_ok=True)
+                if item.name == "metadata":
+                    shutil.copytree(
+                        item,
+                        target_item,
+                        dirs_exist_ok=True,
+                        ignore=lambda src, names: [
+                            n for n in names if (Path(src) / n).is_file() and _should_skip_phase3_file(n)
+                        ],
+                    )
+                else:
+                    shutil.copytree(item, target_item, dirs_exist_ok=True)
             elif item.is_file():
                 shutil.copy2(item, target_item)
 

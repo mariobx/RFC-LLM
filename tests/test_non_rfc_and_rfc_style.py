@@ -225,9 +225,11 @@ def test_rfc_style_shared_stem_pairing_and_zero_cost_cache_hit(tmp_path: Path):
         assert (cache_dir / stem / f"{stem}__verbatim.txt").read_text(encoding="utf-8") == verbatim
         assert (cache_dir / stem / f"{stem}__debloated.txt").exists()
         assert (cache_dir / stem / f"{stem}__rfc_style.txt").exists()
-        assert (run1_dir / f"{stem}_slices" / f"{stem}__verbatim.txt").exists()
-        assert (run1_dir / f"{stem}_slices" / f"{stem}__debloated.txt").exists()
-        assert (run1_dir / f"{stem}_slices" / f"{stem}__rfc_style.txt").exists()
+        assert (run1_dir / "slices" / "verbatim.txt").exists()
+        assert (run1_dir / "slices" / "debloated.txt").exists()
+        assert (run1_dir / "slices" / "rfc_style.txt").exists()
+        assert not (run1_dir / f"{stem}_slices").exists()
+        assert not (run1_dir / "verbatim_slice.txt").exists()
         assert not (cache_dir / f"{stem}__rfc_style.txt").exists()
         assert not (run1_dir / f"{stem}__rfc_style.txt").exists()
         assert f"Verbatim-Companion: {stem}__verbatim.txt" in style1
@@ -249,7 +251,8 @@ def test_rfc_style_shared_stem_pairing_and_zero_cost_cache_hit(tmp_path: Path):
         assert mock_comp.call_count == 1
         assert meta2["cache_hit"] is True
         assert style2 == style1
-        assert (run2_dir / f"{stem}_slices" / f"{stem}__rfc_style.txt").exists()
+        assert (run2_dir / "slices" / "rfc_style.txt").exists()
+        assert not (run2_dir / f"{stem}_slices").exists()
 
         # refresh=True forces regeneration
         _, meta3 = synthesize_or_load_rfc_style_slice(
