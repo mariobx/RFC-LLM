@@ -1101,12 +1101,12 @@ def compute_quality_assessment(
             return False
 
         any_send_crypto = any(
-            ev.direction == "send" and _has_verify_op(ev.message_term)
+            ev.direction == "send" and _has_verify_op(final_spec.expand_term_macros(ev.message_term))
             for r in final_spec.roles
             for ev in r.trace
         )
         any_recv_crypto = any(
-            ev.direction == "recv" and _has_verify_op(ev.message_term)
+            ev.direction == "recv" and _has_verify_op(final_spec.expand_term_macros(ev.message_term))
             for r in final_spec.roles
             for ev in r.trace
         )

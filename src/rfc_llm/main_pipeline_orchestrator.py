@@ -106,6 +106,34 @@ def _extract_rfc_abstract(raw_rfc_text: str) -> str:
     return ""
 
 
+def _extract_body_preview(raw_rfc_text: str, max_chars: int = 2500) -> str:
+    """Extracts a clean opening preview slice for Stage 1 when Abstract or TOC is thin/absent."""
+    lines = raw_rfc_text.splitlines()
+    cleaned: List[str] = []
+    # Skip boilerplate page headers / blank lead-in lines
+    for ln in lines:
+        s = ln.strip()
+        if not cleaned and (
+            not s
+            or s.startswith("\x0c")
+            or re.match(r"^(?:Network Working Group|Internet-Draft|Request for Comments:|Category:|ISSN:|Expires:|Updates:|Obsoletes:)", s, re.IGNORECASE)
+        ):
+            continue
+        if s.startswith("\x0c"):
+            continue
+        cleaned.append(ln)
+        if sum(len(x) + 1 for x in cleaned) >= max_chars * 2:
+            break
+    if not cleaned:
+        return raw_rfc_text[:max_chars].strip()
+    joined = "\n".join(cleaned)
+    # Jump past Table of Contents if present in the preview window
+    toc_end_match = re.search(r"^\s*(?:1(?:\.|\s)\s*(?:Introduction|Scope|Overview|Purpose|Background)\b)", joined, re.MULTILINE | re.IGNORECASE)
+    if toc_end_match and toc_end_match.start() < max_chars:
+        return joined[toc_end_match.start() : toc_end_match.start() + max_chars].strip()
+    return joined[:max_chars].strip()
+
+
 def _read_scm_safe(scm_path: Optional[Path]) -> Optional[str]:
     if scm_path and scm_path.exists():
         return scm_path.read_text(encoding="utf-8", errors="replace")
@@ -912,6 +940,7 @@ def run_rfc_translation_pipeline(
     global_reasoning_effort: Optional[str] = None,
     extraction_reasoning_effort: Optional[str] = None,
     repair_reasoning_effort: Optional[str] = None,
+    force: bool = False,
 ) -> PipelineExecutionSummary:
     """Executes the end-to-end RFC to formally verified MITRE CPSA synthesis pipeline."""
     start_time = time.time()
@@ -1070,6 +1099,7 @@ def run_rfc_translation_pipeline(
         protocol_title = ckpt_data.get("protocol_title") or header_filter_result.title or "Unknown Protocol"
         final_protocol_name = ckpt_data.get("final_protocol_name") or protocol_title
         participating_principals = list(ckpt_data.get("participating_principals") or ["Initiator", "Responder"])
+        protocol_class = ckpt_data.get("protocol_class") or "interactive_handshake"
         intake_rationale = ckpt_data.get("intake_rationale") or "Resumed from Stage 1/2 on-disk checkpoint."
         eligible_rationale_msg = f"Eligible: {intake_rationale}" if intake_rationale else None
         target_sections = list(ckpt_data.get("target_sections") or [])
@@ -1118,7 +1148,7 @@ def run_rfc_translation_pipeline(
             model=active_router_model,
         )
         header_filter_result = filter_rfc_header(raw_rfc_text)
-        if not header_filter_result.is_eligible:
+        if not header_filter_result.is_eligible and not force:
             elapsed = time.time() - start_time
             rfc_cost_summary = GLOBAL_COST_TRACKER.get_current_rfc_summary()
             csv_recorder.log_run(
@@ -1164,15 +1194,22 @@ def run_rfc_translation_pipeline(
                 duration_seconds=elapsed,
                 error_message=header_filter_result.disqualification_reason,
             )
+        if not header_filter_result.is_eligible and force:
+            logger.warning(
+                "FORCE MODE: Bypassing Tier 0 rejection for %s (%s)",
+                header_filter_result.rfc_id or rfc_id,
+                header_filter_result.disqualification_reason,
+            )
 
         rfc_number_str = header_filter_result.rfc_id or rfc_id
-        protocol_title = header_filter_result.title or "Unknown Protocol"
+        protocol_title = header_filter_result.title or rfc_file_path.stem
 
         # -------------------------------------------------------------------------
         # STAGE 1b: Full TOC Parsing & Abstract Extraction
         # -------------------------------------------------------------------------
         toc_entries = parse_table_of_contents(raw_rfc_text)
         abstract_text = _extract_rfc_abstract(raw_rfc_text)
+        body_preview_text = _extract_body_preview(raw_rfc_text, max_chars=2500)
 
         # -------------------------------------------------------------------------
         # STAGE 1c: Tier 1 Applicability Gate
@@ -1186,9 +1223,10 @@ def run_rfc_translation_pipeline(
             model=router_cfg.model if router_cfg else (router_model or global_model),
             max_tokens=router_cfg.max_tokens if router_cfg else (router_max_tokens if router_max_tokens is not None else global_max_tokens),
             timeout=router_cfg.timeout if router_cfg else (router_timeout if router_timeout is not None else global_timeout),
+            body_preview=body_preview_text,
         )
 
-        if not applicability_report.is_cryptographic_protocol:
+        if not applicability_report.is_cryptographic_protocol and not force:
             elapsed = time.time() - start_time
             rfc_cost_summary = GLOBAL_COST_TRACKER.get_current_rfc_summary()
             csv_recorder.log_run(
@@ -1239,6 +1277,13 @@ def run_rfc_translation_pipeline(
                 cost_telemetry=rfc_cost_summary,
                 error_message=applicability_report.rationale,
             )
+        if not applicability_report.is_cryptographic_protocol and force:
+            logger.warning(
+                "FORCE MODE: Overriding Stage 1c rejection for %s [class=%s]: %s",
+                rfc_number_str,
+                applicability_report.protocol_class,
+                applicability_report.rationale,
+            )
 
         # Eligible cryptographic protocol confirmed: create per-RFC output directory, run.log, and numbered tab
         target_output_dir.mkdir(parents=True, exist_ok=True)
@@ -1246,6 +1291,7 @@ def run_rfc_translation_pipeline(
         configure_pipeline_logging(run_log_file=run_log_path)
         final_protocol_name = applicability_report.protocol_name or protocol_title
         participating_principals = applicability_report.participating_principals
+        protocol_class = applicability_report.protocol_class
         intake_rationale = applicability_report.rationale
         eligible_rationale_msg = f"Eligible: {intake_rationale}" if intake_rationale else None
         tab_index = GLOBAL_EVENT_BUS.register_accepted_tab(
@@ -1255,7 +1301,13 @@ def run_rfc_translation_pipeline(
             rfc_title=protocol_title,
             intake_rationale=intake_rationale,
         )
-        logger.info("Eligible Cryptographic Protocol Confirmed [Tab #%d]: %s (%s)", tab_index, rfc_number_str, final_protocol_name)
+        logger.info(
+            "Eligible Cryptographic Protocol Confirmed [Tab #%d, class=%s]: %s (%s)",
+            tab_index,
+            protocol_class,
+            rfc_number_str,
+            final_protocol_name,
+        )
         logger.info("Output Directory: %s", target_output_dir)
 
         GLOBAL_EVENT_BUS.emit("stage_completed", stage=1, protocol_name=final_protocol_name, rfc_id=rfc_number_str, tab_index=tab_index)
@@ -1270,6 +1322,7 @@ def run_rfc_translation_pipeline(
             model=router_cfg.model if router_cfg else (router_model or global_model),
             max_tokens=router_cfg.max_tokens if router_cfg else (router_max_tokens if router_max_tokens is not None else global_max_tokens),
             timeout=router_cfg.timeout if router_cfg else (router_timeout if router_timeout is not None else global_timeout),
+            protocol_class=protocol_class,
         )
 
         try:
@@ -1395,6 +1448,7 @@ def run_rfc_translation_pipeline(
                         "protocol_title": protocol_title,
                         "final_protocol_name": final_protocol_name,
                         "participating_principals": participating_principals,
+                        "protocol_class": protocol_class,
                         "intake_rationale": intake_rationale,
                         "target_sections": target_sections,
                     },
@@ -1492,6 +1546,8 @@ def run_rfc_translation_pipeline(
         "stage1_completed",
         rfc_id=rfc_number_str,
         protocol=final_protocol_name,
+        protocol_class=protocol_class,
+        force=force,
         sections=len(target_sections),
         sliced_lines=slice_lines_count,
         debloated_chars=len(debloated_slice),
@@ -1536,6 +1592,8 @@ def run_rfc_translation_pipeline(
                 max_tokens=extraction_cfg.max_tokens if extraction_cfg else (extraction_max_tokens if extraction_max_tokens is not None else global_max_tokens),
                 timeout=extraction_cfg.timeout if extraction_cfg else (extraction_timeout if extraction_timeout is not None else global_timeout),
                 reasoning_effort=extraction_cfg.reasoning_effort if extraction_cfg else (extraction_reasoning_effort or global_reasoning_effort),
+                protocol_class=protocol_class,
+                force=force,
             )
             # Immediately persist Stage 2 AST checkpoint to disk before Stage 3 (cpsa4json) runs
             initial_ast_path.write_text(protocol_ast.model_dump_json(indent=2), encoding="utf-8")
