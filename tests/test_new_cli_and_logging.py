@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator
 
 import pytest
+import typer.rich_utils as typer_rich_utils
 from typer.testing import CliRunner
 
 from rfc_llm.cli.app import app
@@ -27,9 +28,13 @@ from rfc_llm.system_config import SYSTEM_CONFIG
 
 
 @pytest.fixture
-def cli_runner() -> CliRunner:
+def cli_runner(monkeypatch: pytest.MonkeyPatch) -> CliRunner:
     """Wide, ANSI-free CliRunner so Typer/Rich help never wraps mid-flag."""
-    return CliRunner(env={"COLUMNS": "220", "NO_COLOR": "1", "TERM": "dumb"})
+    monkeypatch.delenv("TERM", raising=False)
+    monkeypatch.setattr(typer_rich_utils, "MAX_WIDTH", 220)
+    monkeypatch.setattr(typer_rich_utils, "COLOR_SYSTEM", None)
+    monkeypatch.setattr(typer_rich_utils, "FORCE_TERMINAL", False)
+    return CliRunner(env={"COLUMNS": "220", "TERMINAL_WIDTH": "220", "NO_COLOR": "1"})
 
 
 @pytest.fixture(autouse=True)

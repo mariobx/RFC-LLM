@@ -19,6 +19,7 @@ from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
 import pytest
+import typer.rich_utils as typer_rich_utils
 from typer.testing import CliRunner
 
 from rfc_llm.cli import cpsa_cmd, resume as resume_mod, split_cmd, think_cmd, view_cmd
@@ -42,9 +43,13 @@ SRC_PKG_ROOT = Path(__file__).resolve().parent.parent / "src" / "rfc_llm"
 
 
 @pytest.fixture
-def cli_runner() -> CliRunner:
+def cli_runner(monkeypatch: pytest.MonkeyPatch) -> CliRunner:
     """Returns a wide, ANSI-free CliRunner so Typer/Rich help text never wraps mid-flag."""
-    return CliRunner(env={"COLUMNS": "220", "NO_COLOR": "1", "TERM": "dumb"})
+    monkeypatch.delenv("TERM", raising=False)
+    monkeypatch.setattr(typer_rich_utils, "MAX_WIDTH", 220)
+    monkeypatch.setattr(typer_rich_utils, "COLOR_SYSTEM", None)
+    monkeypatch.setattr(typer_rich_utils, "FORCE_TERMINAL", False)
+    return CliRunner(env={"COLUMNS": "220", "TERMINAL_WIDTH": "220", "NO_COLOR": "1"})
 
 
 @pytest.fixture(autouse=True)

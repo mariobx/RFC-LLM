@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
+import typer.rich_utils as typer_rich_utils
 from typer.testing import CliRunner
 
 from rfc_llm.cli import think_cmd
@@ -1854,7 +1855,11 @@ class TestZeroLeakageSplitterAuditAndCLI:
         )
         monkeypatch.setattr(think_cmd, "get_last_failed_jobs", lambda: [])
 
-        runner = CliRunner(env={"COLUMNS": "220", "NO_COLOR": "1", "TERM": "dumb"})
+        monkeypatch.delenv("TERM", raising=False)
+        monkeypatch.setattr(typer_rich_utils, "MAX_WIDTH", 220)
+        monkeypatch.setattr(typer_rich_utils, "COLOR_SYSTEM", None)
+        monkeypatch.setattr(typer_rich_utils, "FORCE_TERMINAL", False)
+        runner = CliRunner(env={"COLUMNS": "220", "TERMINAL_WIDTH": "220", "NO_COLOR": "1"})
         ok_res = runner.invoke(
             app,
             [
