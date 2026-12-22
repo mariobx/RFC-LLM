@@ -1101,12 +1101,12 @@ def compute_quality_assessment(
             return False
 
         any_send_crypto = any(
-            ev.direction == "send" and _has_verify_op(ev.message_term)
+            ev.direction == "send" and _has_verify_op(final_spec.expand_term_macros(ev.message_term))
             for r in final_spec.roles
             for ev in r.trace
         )
         any_recv_crypto = any(
-            ev.direction == "recv" and _has_verify_op(ev.message_term)
+            ev.direction == "recv" and _has_verify_op(final_spec.expand_term_macros(ev.message_term))
             for r in final_spec.roles
             for ev in r.trace
         )
@@ -1206,11 +1206,16 @@ def write_trajectory_metadata_bundle(
     goal_verification: Optional[Dict[str, Any]] = None,
     rfc_style_fidelity_audit: Optional[Dict[str, Any]] = None,
     sas_report: Optional[Dict[str, Any]] = None,
+    metadata_dir: Optional[Path] = None,
+    security_goals_dir: Optional[Path] = None,
 ) -> Path:
     """Computes programmatic CPSA verification metrics, prepends `.scm` metadata headers,
-    and writes `<protocol_stem>_trajectory.json` into `output_dir`.
+    and writes `<protocol_stem>_trajectory.json` into `metadata_dir or output_dir`.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
+    effective_metadata_dir = metadata_dir or output_dir
+    effective_metadata_dir.mkdir(parents=True, exist_ok=True)
+    effective_goals_dir = security_goals_dir or output_dir
     now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     compact_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -1236,7 +1241,13 @@ def write_trajectory_metadata_bundle(
                 extract_shape_analysis_sentences as _extract_sas_report,
             )
 
-            expected_sas_path = output_dir / f"{trace_txt_path.stem}_sas.txt"
+            expected_sas_path = effective_goals_dir / f"{trace_txt_path.stem}_sas.txt"
+            if not expected_sas_path.exists():
+                fallback_sas_path = output_dir / f"{trace_txt_path.stem}_sas.txt"
+                if fallback_sas_path.exists():
+                    expected_sas_path = fallback_sas_path
+                elif security_goals_dir is not None:
+                    expected_sas_path.parent.mkdir(parents=True, exist_ok=True)
             effective_sas_report = _extract_sas_report(
                 trace_txt_path,
                 algebra=None,
@@ -1268,9 +1279,10 @@ def write_trajectory_metadata_bundle(
     if effective_goal_verification is None and solver_passed and final_scm_path and final_scm_path.exists():
         try:
             from rfc_llm.verification_engine.mitre_goal_verifier import execute_mitre_goal_verification
+            effective_goals_dir.mkdir(parents=True, exist_ok=True)
             effective_goal_verification = execute_mitre_goal_verification(
                 scm_path=final_scm_path,
-                output_dir=output_dir,
+                output_dir=effective_goals_dir,
                 shapes_analysis=shapes_analysis,
             ).model_dump()
         except Exception:
@@ -1349,7 +1361,7 @@ def write_trajectory_metadata_bundle(
         else (final_spec.protocol_name if final_spec else rfc_id)
     )
     stem = re.sub(r"[^a-z0-9_-]+", "_", (raw_stem or rfc_id).lower()).strip("_") or "protocol"
-    trajectory_path = output_dir / f"{stem}_trajectory.json"
+    trajectory_path = effective_metadata_dir / f"{stem}_trajectory.json"
 
     from rfc_llm.cost_tracker import GLOBAL_COST_TRACKER
     rfc_cost_summary = GLOBAL_COST_TRACKER.get_current_rfc_summary()

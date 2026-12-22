@@ -2,7 +2,7 @@
 
 Produces `<stem>__rfc_style.txt` paired side-by-side with `<stem>__verbatim.txt`
 and `<stem>__debloated.txt` inside per-protocol directories:
-`refrences/global_standards/paired_slices/<stem>/` and `<run>/<stem>/<stem>_slices/`,
+`refrences/global_standards/paired_slices/<stem>/` and `<run>/<stem>/slices/`,
 linked by `Verbatim-SHA256` for $0.00 cross-run cache hits.
 """
 
@@ -451,11 +451,15 @@ def synthesize_or_load_rfc_style_slice(
 
     run_rfc_style_path: Optional[Path] = None
     if run_output_dir is not None:
-        run_slices_dir = run_output_dir / f"{canon_stem}_slices"
+        run_slices_dir = run_output_dir / "slices"
         run_slices_dir.mkdir(parents=True, exist_ok=True)
-        (run_slices_dir / f"{canon_stem}__verbatim.txt").write_text(verbatim_slice, encoding="utf-8")
-        (run_slices_dir / f"{canon_stem}__debloated.txt").write_text(debloated_slice, encoding="utf-8")
-        run_rfc_style_path = run_slices_dir / f"{canon_stem}__rfc_style.txt"
+        run_verbatim_path = run_slices_dir / "verbatim.txt"
+        run_debloated_path = run_slices_dir / "debloated.txt"
+        if not run_verbatim_path.exists():
+            run_verbatim_path.write_text(verbatim_slice, encoding="utf-8")
+        if not run_debloated_path.exists():
+            run_debloated_path.write_text(debloated_slice, encoding="utf-8")
+        run_rfc_style_path = run_slices_dir / "rfc_style.txt"
         run_rfc_style_path.write_text(rfc_style_text, encoding="utf-8")
 
     fidelity_audit = audit_rfc_style_fidelity(debloated_slice, rfc_style_text)

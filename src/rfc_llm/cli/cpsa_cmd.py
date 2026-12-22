@@ -502,6 +502,14 @@ def cpsa_command(
             rich_help_panel="Batch & CSV Filtering",
         ),
     ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Bypass Stage 0, Stage 1, and Stage 2 eligibility bailouts (explicit user override).",
+            rich_help_panel="Batch & CSV Filtering",
+        ),
+    ] = False,
     csv: Annotated[
         Optional[str],
         typer.Option(
@@ -960,13 +968,16 @@ def cpsa_command(
                 )
 
         if opts.tier0_eligible_only:
-            before_t0 = len(planned_rfc_files)
-            planned_rfc_files = [
-                f
-                for f in planned_rfc_files
-                if filter_rfc_header(f.read_text(encoding="utf-8", errors="ignore")).is_eligible
-            ]
-            print(f"[BATCH] Tier 0 pre-filter retained {len(planned_rfc_files)}/{before_t0} candidate RFCs")
+            if opts.force:
+                print("[BATCH] --force active: bypassing --tier0-eligible-only pre-filter")
+            else:
+                before_t0 = len(planned_rfc_files)
+                planned_rfc_files = [
+                    f
+                    for f in planned_rfc_files
+                    if filter_rfc_header(f.read_text(encoding="utf-8", errors="ignore")).is_eligible
+                ]
+                print(f"[BATCH] Tier 0 pre-filter retained {len(planned_rfc_files)}/{before_t0} candidate RFCs")
 
         if opts.random:
             _random.shuffle(planned_rfc_files)
@@ -1129,6 +1140,7 @@ def cpsa_command(
                 global_reasoning_effort=opts.reasoning_effort,
                 extraction_reasoning_effort=extract_cfg.reasoning_effort,
                 repair_reasoning_effort=repair_cfg.reasoning_effort,
+                force=opts.force,
             )
         except Exception as exc:
             typer.echo(f"[ERROR] Unhandled exception on {rfc_file.name}: {exc}", err=True)

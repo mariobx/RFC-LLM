@@ -90,6 +90,7 @@ class CpsaRunOptions:
     retry_failed: bool = False
     random: bool = False
     tier0_eligible_only: bool = False
+    force: bool = False
     csv: Optional[str] = None
     keep_ineligible: bool = False
 
@@ -501,6 +502,8 @@ def _build_resume_command_string(
         cmd.extend(["--pattern", str(pattern)])
     if getattr(args, "tier0_eligible_only", False):
         cmd.append("--tier0-eligible-only")
+    if getattr(args, "force", False):
+        cmd.append("--force")
     if getattr(args, "random", False):
         cmd.append("--random")
     if getattr(args, "retry_failed", False):
@@ -601,6 +604,7 @@ def _save_run_manifest_and_last_run(
             "target_eligible": getattr(args, "target_eligible", None),
             "pattern": getattr(args, "pattern", "rfc*.txt"),
             "tier0_eligible_only": bool(getattr(args, "tier0_eligible_only", False)),
+            "force": bool(getattr(args, "force", False)),
             "random": bool(getattr(args, "random", False)),
             "retry_failed": bool(getattr(args, "retry_failed", False)),
             "keep_ineligible": bool(getattr(args, "keep_ineligible", False)),

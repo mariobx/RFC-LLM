@@ -15,6 +15,7 @@ from rfc_llm.generate_think.dataset_builder import (
     _atomic_write_json,
     _build_sft_and_dpo_records,
     _can_reuse_existing_think,
+    _proto_dir_for_trajectory,
     _write_companion_training_files,
     build_dpo_audit_report,
     discover_trajectories,
@@ -154,9 +155,9 @@ def generate_think_for_trajectory(
     if not trajectory_json_path.exists():
         raise FileNotFoundError(f"Trajectory JSON not found: {trajectory_json_path}")
 
-    rfc_dir = trajectory_json_path.parent
+    proto_dir = _proto_dir_for_trajectory(trajectory_json_path)
     in_place = output_dir is None
-    dest_dir = output_dir.resolve() if output_dir else rfc_dir
+    dest_dir = output_dir.resolve() if output_dir else trajectory_json_path.parent
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     stem = re.sub(r"_trajectory$", "", trajectory_json_path.stem)
@@ -198,7 +199,7 @@ def generate_think_for_trajectory(
             except Exception:
                 pass
         if output_dir is None:
-            effective_run_root = run_root_dir or rfc_dir.parent
+            effective_run_root = run_root_dir or proto_dir.parent
             update_metadata_index_with_think_file(
                 run_root_dir=effective_run_root,
                 trajectory_json_path=trajectory_json_path,
@@ -310,7 +311,7 @@ def generate_think_for_trajectory(
     )
 
     if output_dir is None:
-        effective_run_root = run_root_dir or rfc_dir.parent
+        effective_run_root = run_root_dir or proto_dir.parent
         update_metadata_index_with_think_file(
             run_root_dir=effective_run_root,
             trajectory_json_path=trajectory_json_path,
@@ -418,10 +419,10 @@ def process_targets(
     for idx, (traj_path, run_root_dir) in enumerate(discovered, start=1):
         if run_root_dir:
             unique_run_roots.add(run_root_dir)
-        rfc_dir = traj_path.parent
+        proto_dir = _proto_dir_for_trajectory(traj_path)
         stem = re.sub(r"_trajectory$", "", traj_path.stem)
         if bundle_root:
-            folder_name = rfc_dir.name
+            folder_name = proto_dir.name
             if folder_name in used_folder_names:
                 disambig = run_root_dir.name if run_root_dir else stem
                 folder_name = f"{folder_name}__{disambig}"
@@ -430,7 +431,7 @@ def process_targets(
             used_folder_names.add(folder_name)
             dest_dir: Optional[Path] = bundle_root / folder_name
         else:
-            folder_name = rfc_dir.name
+            folder_name = proto_dir.name
             dest_dir = None
         work_items.append((idx, traj_path, run_root_dir, folder_name, dest_dir))
 
@@ -485,14 +486,15 @@ def process_targets(
         wave: int,
     ) -> Optional[Dict[str, Any]]:
         idx, traj_path, run_root_dir, folder_name, dest_dir = item
-        rfc_dir = traj_path.parent
+        proto_dir = _proto_dir_for_trajectory(traj_path)
+        traj_dir = traj_path.parent
         stem = re.sub(r"_trajectory$", "", traj_path.stem)
         bundle_names = _artifact_filenames(stem, target_format=fmt, in_place=False)
         inplace_names = _artifact_filenames(stem, target_format=fmt, in_place=True)
         try:
             if bundle_root and dest_dir is not None:
                 dest_think_candidate = dest_dir / bundle_names["think"]
-                src_think_candidate = rfc_dir / inplace_names["think"]
+                src_think_candidate = traj_dir / inplace_names["think"]
                 reused = _can_reuse_existing_think(
                     dest_think_candidate,
                     mode=mode,
@@ -512,7 +514,7 @@ def process_targets(
                     src_reusable = True
 
                 materialize_protocol_bundle(
-                    rfc_dir=rfc_dir,
+                    rfc_dir=proto_dir,
                     think_json_path=src_think_candidate if (src_reusable and not dest_think_candidate.exists()) else None,
                     bundle_root=bundle_root,
                     folder_name=folder_name,
@@ -540,7 +542,7 @@ def process_targets(
                 effective_dir = dest_dir
                 active_names = bundle_names
             else:
-                src_think_candidate = rfc_dir / inplace_names["think"]
+                src_think_candidate = traj_dir / inplace_names["think"]
                 reused = _can_reuse_existing_think(
                     src_think_candidate,
                     mode=mode,
@@ -567,7 +569,7 @@ def process_targets(
                         timeout=timeout,
                         **dpo_extra_kwargs,
                     )
-                effective_dir = rfc_dir
+                effective_dir = proto_dir
                 active_names = inplace_names
 
             think_data = json.loads(think_path.read_text(encoding="utf-8"))
@@ -578,9 +580,28 @@ def process_targets(
                 .get("total_realized_shapes", 0)
                 or 0
             )
-            shapes_xhtml = next(iter(sorted(effective_dir.glob("*_shapes.xhtml"))), None)
+            shapes_xhtml: Optional[Path] = None
+            for _search_dir in (effective_dir / "cpsa", effective_dir):
+                if _search_dir.is_dir():
+                    _found_xh = sorted(p for p in _search_dir.glob("*_shapes.xhtml") if p.is_file())
+                    if _found_xh:
+                        shapes_xhtml = _found_xh[0]
+                        break
             scm_file = effective_dir / f"{stem}.scm"
-            spec_json_file = effective_dir / active_names["spec_json"]
+            for _search_dir in (effective_dir / "cpsa", effective_dir):
+                if not _search_dir.is_dir():
+                    continue
+                _exact_scm = _search_dir / f"{stem}.scm"
+                if _exact_scm.is_file() and not _exact_scm.name.endswith("_goals.scm"):
+                    scm_file = _exact_scm
+                    break
+                _non_goals_scm = sorted(
+                    p for p in _search_dir.glob("*.scm") if p.is_file() and not p.name.endswith("_goals.scm")
+                )
+                if _non_goals_scm:
+                    scm_file = _non_goals_scm[0]
+                    break
+            spec_json_file = think_path.parent / active_names["spec_json"]
 
             sft_msgs = think_data["sft_messages"]
             prompt_chars = sum(len(m.get("content", "")) for m in sft_msgs[:2])
@@ -681,7 +702,7 @@ def process_targets(
                 "trajectory_file": traj_path.name,
                 "think_file": think_path.name,
                 "train_file": active_names["train"],
-                "source_dir": str(rfc_dir),
+                "source_dir": str(proto_dir),
             }
 
             result_dict = {

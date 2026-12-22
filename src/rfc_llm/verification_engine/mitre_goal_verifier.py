@@ -277,9 +277,12 @@ def _parse_defprotocol(defproto_sexpr: str) -> Tuple[str, Dict[str, Dict[str, An
                 auth.extend(c_parts[1:])
         first_pos: Dict[str, int] = {}
         first_dir: Dict[str, str] = {}
+        has_recv_or_load = False
         for idx, ev in enumerate(trace_events):
             ev_parts = _unwrap_sexpr(ev)
             ev_dir = ev_parts[0] if ev_parts else ""
+            if ev_dir in ("recv", "load"):
+                has_recv_or_load = True
             for atom in _extract_atoms_in_sexpr(ev):
                 if atom in var_sorts and atom not in first_pos:
                     first_pos[atom] = idx
@@ -290,6 +293,7 @@ def _parse_defprotocol(defproto_sexpr: str) -> Tuple[str, Dict[str, Dict[str, An
             "trace_len": len(trace_events),
             "first_pos": first_pos,
             "first_dir": first_dir,
+            "has_recv_or_load": has_recv_or_load,
             "non_orig": non_orig,
             "pen_non_orig": pen_non_orig,
             "uniq_orig": uniq_orig,
@@ -1154,6 +1158,14 @@ def generate_mitre_goals_scm(
 
         # Case B: Single-strand participant POV skeleton -> Peer Authentication + Principal/Key Agreement
         if len(skel["strands"]) != 1:
+            continue
+        if not roles.get(pov_role, {}).get("has_recv_or_load", True):
+            logger.debug(
+                "Skipping auto-synthesized peer-auth/agreement defgoals for strictly send-only role '%s' in '%s' "
+                "(no recv/load event; secrecy and explicit spec_security_goals are still checked).",
+                pov_role,
+                proto_name,
+            )
             continue
         other_roles = [r_name for r_name in roles if r_name != pov_role and roles[r_name]["trace_len"] >= 1]
         if not other_roles:

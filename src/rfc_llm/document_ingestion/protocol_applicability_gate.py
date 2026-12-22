@@ -5,7 +5,7 @@ determine whether it specifies an interactive cryptographic security protocol
 eligible for MITRE CPSA 4.4.9 formal verification.
 """
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 import litellm
 from pydantic import BaseModel, Field
 
@@ -20,13 +20,30 @@ from rfc_llm.system_config import SYSTEM_CONFIG, complete_llm_request
 
 logger = get_pipeline_logger("applicability_gate")
 
+ProtocolClassLiteral = Literal[
+    "interactive_handshake",
+    "link_layer_frame_security",
+    "artifact_signing_attestation",
+    "channel_layered_auth",
+    "stateful_key_management",
+    "ineligible",
+]
+
 
 class ProtocolApplicabilityReport(BaseModel):
-    """Assessment of whether an RFC specifies an interactive cryptographic protocol eligible for CPSA."""
+    """Assessment of whether a specification is eligible for MITRE CPSA 4.4.9 formal verification."""
 
     is_cryptographic_protocol: bool = Field(
         ...,
-        description="True if the document specifies an interactive protocol with cryptographic terms (keys, nonces, auth)",
+        description=(
+            "True if the document specifies a protocol in one of the 5 eligible MITRE CPSA classes "
+            "(interactive handshake, link-layer frame security, artifact signing/attestation, "
+            "channel-layered auth, or stateful key management)"
+        ),
+    )
+    protocol_class: ProtocolClassLiteral = Field(
+        default="interactive_handshake",
+        description="Classified MITRE CPSA protocol class, or 'ineligible' when rejected",
     )
     protocol_name: Optional[str] = Field(None, description="Standard protocol name extracted from title")
     participating_principals: List[str] = Field(
@@ -35,7 +52,11 @@ class ProtocolApplicabilityReport(BaseModel):
     )
     has_keys_or_nonces: bool = Field(
         ...,
-        description="True if the protocol uses encryption keys, certificates, nonces, or digital signatures",
+        description="True if the protocol uses encryption keys, certificates, nonces, MACs, or digital signatures",
+    )
+    has_secure_channels: bool = Field(
+        default=False,
+        description="True if the protocol layers application-level auth/tokens/proofs over TLS/HTTPS (conf/auth channels)",
     )
     rationale: str = Field(..., description="Justification for acceptance or rejection")
 
@@ -49,8 +70,9 @@ def evaluate_protocol_applicability(
     model: Optional[str] = None,
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
+    body_preview: Optional[str] = None,
 ) -> ProtocolApplicabilityReport:
-    """Evaluates an RFC using its frontmatter and entire TOC to determine CPSA eligibility."""
+    """Evaluates a specification using its frontmatter, full TOC, and optional body preview for CPSA eligibility."""
     cfg = SYSTEM_CONFIG.resolve_stage_llm_config(
         "router",
         model=model,
@@ -62,6 +84,9 @@ def evaluate_protocol_applicability(
     logger.info("Evaluating protocol applicability for %s: '%s' using model %s", rfc_id, title, model_name)
 
     toc_summary = "\n".join(f"{entry.section_id} {entry.title}" for entry in toc_entries)
+    preview_block = ""
+    if body_preview and body_preview.strip() and (len(abstract.strip()) < 120 or len(toc_entries) < 3):
+        preview_block = f"Document Opening Preview:\n{body_preview.strip()}\n\n"
 
     user_prompt = (
         f"RFC Identifier: {rfc_id}\n"
@@ -69,7 +94,9 @@ def evaluate_protocol_applicability(
         f"Category: {category}\n\n"
         f"Abstract:\n{abstract}\n\n"
         f"Complete Table of Contents:\n{toc_summary}\n\n"
-        "Determine if this RFC is an eligible interactive cryptographic protocol for MITRE CPSA formal verification."
+        f"{preview_block}"
+        "Classify this specification into one of the 5 eligible MITRE CPSA 4.4.9 protocol classes "
+        "or 'ineligible', and determine whether it qualifies for formal verification."
     )
 
     system_prompt = build_schema_system_prompt(
@@ -102,28 +129,46 @@ def evaluate_protocol_applicability(
 
         report = ProtocolApplicabilityReport.model_validate(report_data)
 
-        if report.is_cryptographic_protocol and (
-            not report.has_keys_or_nonces or len(report.participating_principals) < 2
-        ):
+        if report.protocol_class == "ineligible" and report.is_cryptographic_protocol:
             logger.info(
-                "Tier 1 REJECT (Incomplete Crypto/Principals): %s had is_cryptographic_protocol=True "
-                "but has_keys_or_nonces=%s, principals=%s",
+                "Tier 1 REJECT (Class Ineligible): %s returned is_cryptographic_protocol=True with protocol_class='ineligible'",
                 rfc_id,
-                report.has_keys_or_nonces,
-                report.participating_principals,
             )
             report.is_cryptographic_protocol = False
 
+        if report.is_cryptographic_protocol and (
+            not (report.has_keys_or_nonces or report.has_secure_channels)
+            or len(report.participating_principals) < 2
+        ):
+            logger.info(
+                "Tier 1 REJECT (Incomplete Crypto/Principals): %s had is_cryptographic_protocol=True "
+                "but protocol_class=%s, has_keys_or_nonces=%s, has_secure_channels=%s, principals=%s",
+                rfc_id,
+                report.protocol_class,
+                report.has_keys_or_nonces,
+                report.has_secure_channels,
+                report.participating_principals,
+            )
+            report.is_cryptographic_protocol = False
+            report.protocol_class = "ineligible"
+
         if report.is_cryptographic_protocol:
             logger.info(
-                "Tier 1 ACCEPT: %s is eligible (Protocol: '%s', Principals: %s). Reason: %s",
+                "Tier 1 ACCEPT: %s is eligible [class=%s] (Protocol: '%s', Principals: %s, secure_channels=%s). Reason: %s",
                 rfc_id,
+                report.protocol_class,
                 report.protocol_name,
                 report.participating_principals,
+                report.has_secure_channels,
                 report.rationale,
             )
         else:
-            logger.info("Tier 1 REJECT: %s is ineligible. Reason: %s", rfc_id, report.rationale)
+            logger.info(
+                "Tier 1 REJECT: %s is ineligible [class=%s]. Reason: %s",
+                rfc_id,
+                report.protocol_class,
+                report.rationale,
+            )
 
         return report
 
@@ -132,20 +177,23 @@ def evaluate_protocol_applicability(
         if isinstance(exc, CostBudgetExceededError):
             raise
         logger.error("LLM gatekeeper evaluation failed: %s. Falling back to heuristic check.", str(exc))
-        combined_text = f"{title} {abstract} {toc_summary}".lower()
+        combined_text = f"{title} {abstract} {toc_summary} {body_preview or ''}".lower()
         has_crypto = any(
             term in combined_text
-            for term in ["cryptographic", "handshake", "cipher", "secret", "nonce", "authentication service"]
+            for term in ["cryptographic", "handshake", "cipher", "secret", "nonce", "authentication service", "aead", "signature", "mac"]
         )
         is_protocol = any(
             term in combined_text
-            for term in ["protocol", "exchange", "message format", "handshake"]
+            for term in ["protocol", "exchange", "message format", "handshake", "frame", "security association"]
         )
+        accepted = has_crypto and is_protocol
 
         return ProtocolApplicabilityReport(
-            is_cryptographic_protocol=has_crypto and is_protocol,
+            is_cryptographic_protocol=accepted,
+            protocol_class="interactive_handshake" if accepted else "ineligible",
             protocol_name=title,
             participating_principals=["initiator", "responder"] if has_crypto else [],
             has_keys_or_nonces=has_crypto,
+            has_secure_channels=False,
             rationale=f"Heuristic determination: crypto_terms={has_crypto}, protocol_terms={is_protocol}",
         )
