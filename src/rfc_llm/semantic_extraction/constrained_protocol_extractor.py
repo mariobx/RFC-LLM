@@ -45,6 +45,8 @@ def extract_protocol_specification(
     timeout: Optional[int] = None,
     correction_model: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
+    protocol_class: Optional[str] = None,
+    force: bool = False,
 ) -> CPSAProtocolSpecification:
     """Extracts a validated CPSAProtocolSpecification from verbatim RFC text."""
     global LAST_EXTRACTION_METADATA
@@ -69,12 +71,22 @@ def extract_protocol_specification(
     )
 
     principals_hint = f"Expected Principals: {', '.join(principals)}" if principals else ""
+    class_hint = f"Protocol Class: {protocol_class}" if protocol_class else ""
+    force_block = (
+        "\nFORCE MODE ACTIVE: The user explicitly passed --force to model this document in MITRE CPSA 4.4.9. "
+        "Do NOT bail out with `is_verifiable_protocol: false`; extract the faithful roles, messages/frames, "
+        "and explicit cryptographic or secure-channel structure present in the specification above.\n"
+        if force
+        else ""
+    )
 
     user_prompt = (
         f"Protocol Identifier: {protocol_name}\n"
-        f"{principals_hint}\n\n"
+        f"{principals_hint}\n"
+        f"{class_hint}\n\n"
         "Verbatim RFC Exchange Specification (SOLE GROUND TRUTH — STRICT 1-TO-1 FIDELITY REQUIRED):\n"
         f"{verbatim_slice}\n\n"
+        f"{force_block}"
         "Extract the complete CPSAProtocolSpecification adhering to all MITRE CPSA 4.4.9 executability and sort constraints.\n"
         "CRITICAL ZERO-HALLUCINATION RULE: Model strictly the roles, message flights, fields, and cryptographic "
         "operations defined in the Verbatim RFC Exchange Specification above. Do NOT invent fictional messages, "
@@ -312,7 +324,11 @@ def extract_protocol_specification(
         except Exception as exc:
             logger.warning("Cryptographic primitive self-correction call failed (%s); marking unverifiable.", exc)
 
-        if specification.is_verifiable_protocol and not specification.has_cryptographic_primitives():
+        if (
+            not force
+            and specification.is_verifiable_protocol
+            and not specification.has_cryptographic_primitives()
+        ):
             specification.is_verifiable_protocol = False
             specification.ineligibility_reason = (
                 specification.ineligibility_reason
@@ -381,6 +397,14 @@ def extract_protocol_specification(
             logger.info("Stage 2 secrecy listener self-correction SUCCEEDED")
         except Exception as exc:
             logger.warning("Stage 2 secrecy listener self-correction skipped (%s); continuing.", exc)
+
+    if force and not specification.is_verifiable_protocol and specification.roles:
+        logger.warning(
+            "FORCE MODE: Overriding Stage 2 is_verifiable_protocol=False for '%s' (%d extracted roles).",
+            protocol_name,
+            len(specification.roles),
+        )
+        specification.is_verifiable_protocol = True
 
     if not specification.is_verifiable_protocol or not specification.roles:
         logger.info(

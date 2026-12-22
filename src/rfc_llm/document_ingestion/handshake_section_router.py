@@ -109,6 +109,32 @@ def _append_security_considerations_sections(
     return result
 
 
+_CLASS_ROUTING_HINTS = {
+    "interactive_handshake": (
+        "Class hint (interactive_handshake): Select handshake flights, key derivation, "
+        "authentication/signature verification, and Security Considerations."
+    ),
+    "link_layer_frame_security": (
+        "Class hint (link_layer_frame_security): Select frame/header format, Security Association (SA) "
+        "structure, sender/receiver cryptographic processing, IV/anti-replay sequence checks, "
+        "security modes (auth-only, enc-only, auth-enc), and Security Considerations."
+    ),
+    "artifact_signing_attestation": (
+        "Class hint (artifact_signing_attestation): Select envelope/manifest/claim structure, "
+        "signing/attestation generation, timestamping/TSA or CA flows, verifier validation rules, "
+        "and Security Considerations."
+    ),
+    "channel_layered_auth": (
+        "Class hint (channel_layered_auth): Select authorization, redirect/code, token, challenge, "
+        "PKCE/DPoP/proof-of-possession flows, TLS/HTTPS channel requirements, and Security Considerations."
+    ),
+    "stateful_key_management": (
+        "Class hint (stateful_key_management): Select SA/key lifecycle state machines, OTAR/rekeying "
+        "or KeyUpdate commands, group key distribution, PCR/memory updates, and Security Considerations."
+    ),
+}
+
+
 def route_handshake_sections(
     rfc_id: str,
     protocol_name: str,
@@ -116,6 +142,7 @@ def route_handshake_sections(
     model: Optional[str] = None,
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
+    protocol_class: Optional[str] = None,
 ) -> List[str]:
     """Uses a structured LLM call to select the exchange section IDs from the TOC."""
     if not toc_entries:
@@ -130,15 +157,26 @@ def route_handshake_sections(
     )
     model_name = cfg.model
     sampling_temp = cfg.temperature
-    logger.info("Routing exchange sections for %s ('%s') using %s", rfc_id, protocol_name, model_name)
+    logger.info(
+        "Routing exchange sections for %s ('%s', class=%s) using %s",
+        rfc_id,
+        protocol_name,
+        protocol_class or "unspecified",
+        model_name,
+    )
 
     toc_formatted = "\n".join(f"{entry.section_id} {entry.title}" for entry in toc_entries)
+    class_hint = _CLASS_ROUTING_HINTS.get(str(protocol_class or "").strip(), "")
+    class_hint_block = f"{class_hint}\n\n" if class_hint else ""
 
     user_prompt = (
         f"Protocol Name: {protocol_name}\n"
-        f"RFC: {rfc_id}\n\n"
+        f"RFC: {rfc_id}\n"
+        f"Protocol Class: {protocol_class or 'unspecified'}\n\n"
+        f"{class_hint_block}"
         f"Table of Contents:\n{toc_formatted}\n\n"
-        "Select the section IDs containing the primary cryptographic message exchange or handshake. "
+        "Select the section IDs containing the primary cryptographic message exchange, frame processing, "
+        "signing/verification rules, or key management flow. "
         "Output ONLY bare numerical and dotted section IDs (e.g., \"3\", \"4.1\", \"7.1.2\") without '#' or 'Section'."
     )
 
