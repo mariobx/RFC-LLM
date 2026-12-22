@@ -24,7 +24,6 @@ DISQUALIFIED_TITLE_KEYWORDS = [
     "definitions of managed objects",
     " mib",
     " mib-",
-    "architecture",
     "applicability statement",
     "problem statement",
     "requirements for",
@@ -34,12 +33,10 @@ DISQUALIFIED_TITLE_KEYWORDS = [
     "guidance for",
     "use cases",
     "threat model",
-    "framework for",
     "dhcp option",
     "dhcpv6 option",
     "header extension",
     "padding option",
-    "security mechanisms",
     "data model",
     "yang",
     "meeting",
@@ -49,26 +46,38 @@ DISQUALIFIED_TITLE_KEYWORDS = [
 ]
 
 DISQUALIFIED_CATEGORIES = [
-    "historic",
     "best current practice",
 ]
 
 FRONTMATTER_CRYPTO_REGEX = re.compile(
-    r"\b(cryptograph|cipher|encrypt|decrypt|diffie-hellman|ecdh|dh\b|hmac|mac\b|signature|"
-    r"shared\s+secret|key\s+exchange|key\s+agreement|key\s+establishment|key\s+derivation|"
+    r"\b(cryptograph|cipher|encrypt|decrypt|diffie-hellman|ecdh|hmac|cmac|gmac|poly1305|"
+    r"message\s+authentication\s+code|signature|shared\s+secret|"
+    r"key\s+exchange|key\s+agreement|key\s+establishment|key\s+derivation|key\s+encapsulation|"
     r"handshake|nonce|public\s+key|private\s+key|symmetric\s+key|session\s+key|"
     r"authentication|authenticated|authenticator|certificate|x\.509|pkix|"
     r"tls|dtls|ipsec|ike|ikev2|isakmp|oakley|kerberos|edhoc|oscore|wireguard|ssh|secsh|"
-    r"sasl|gss-api|gssapi|eap|pana|hip\b|mls\b|acme|ntpsec|nts\b|dnscurve|dnssec|rpki|"
-    r"s/mime|openpgp|cms\b|cose|jose|jwt|jws|jwe|oauth|openid|spake|pake|srp\b|ake\b|"
-    r"rekeying|otar|attestation|spdm|suci|apdu|cryptogram|commissioning|provisioning|"
-    r"pairing|noise\b|x3dh|pqxdh|double\s+ratchet|olm|megolm)\b",
+    r"sasl|gss-api|gssapi|eap|pana|host\s+identity\s+protocol|messaging\s+layer\s+security|"
+    r"acme|ntpsec|network\s+time\s+security|dnscurve|dnssec|rpki|"
+    r"s/mime|openpgp|cryptographic\s+message\s+syntax|cose|jwt|jws|jwe|"
+    r"json\s+web\s+(?:signature|encryption|token|key)|oauth|openid|spake|pake|"
+    r"secure\s+remote\s+password|srp-?6a?|rekeying|otar|attestation|spdm|suci|apdu|cryptogram|"
+    r"bluetooth\s+pairing|device\s+pairing|pairing[\s-]+based|"
+    r"noise\s+(?:protocol|framework|handshake|pattern)|noise_[a-z]{2}|x3dh|pqxdh|double\s+ratchet|olm|megolm|"
+    r"sdls|security\s+association|anti[\s-]*replay|replay\s+protection|aead|"
+    r"aes[\s-]*gcm|aes[\s-]*ccm|chacha20|hpke|oprf|voprf|blind\s+signature|"
+    r"ml[\s-]*kem|post[\s-]*quantum|ms[\s-]*chap|challenge\s+handshake\s+authentication|"
+    r"digest\s+auth(?:entication)?|c2pa|time[\s-]*stamp(?:ing)?\s+(?:token|protocol|authority|request|response)|"
+    r"tstinfo|rfc\s*3161|sigstore|fido2|fido\s+alliance|webauthn|oidc|pkce|dpop|"
+    r"trusted\s+platform\s+module|platform\s+configuration\s+register|remote\s+attestation\s+procedure|"
+    r"encapsulating\s+security\s+payload|srtp|dtls[\s-]*srtp|gkmp|gdoi|scitt)\b",
     re.IGNORECASE,
 )
 
 FRONTMATTER_PROTOCOL_REGEX = re.compile(
     r"\b(protocol|handshake|exchange|authentication|key\s+agreement|key\s+establishment|"
-    r"session|message|client|server|initiator|responder|peer)\b",
+    r"session|message|client|server|initiator|responder|peer|"
+    r"frame|sender|receiver|signer|verifier|attester|relying\s+party|"
+    r"security\s+association|telecommand|telemetry|envelope|assertion|credential|rekey)\b",
     re.IGNORECASE,
 )
 
@@ -82,10 +91,10 @@ def filter_rfc_header(raw_rfc_text: str) -> HeaderFilterResult:
 
     # 1. Line count check (trivial errata / 1-page stubs)
     total_lines = len(raw_rfc_text.splitlines())
-    is_non_rfc_hint = bool(re.search(r"^Document-ID:", header_text, re.MULTILINE | re.IGNORECASE)) and not bool(
-        re.search(r"Request for Comments:\s*#?\d+", header_text, re.IGNORECASE)
-    )
-    min_lines_threshold = 30 if is_non_rfc_hint else 60
+    rfc_match = re.search(r"Request for Comments:\s*#?(\d+)", header_text, re.IGNORECASE)
+    doc_id_match = re.search(r"^Document-ID:\s*(.+)$", header_text, re.MULTILINE | re.IGNORECASE)
+    is_non_rfc_spec = bool(doc_id_match) or not bool(rfc_match)
+    min_lines_threshold = 30 if is_non_rfc_spec else 60
     if total_lines < min_lines_threshold:
         logger.info("Tier 0 REJECT: File has only %d lines (trivial stub)", total_lines)
         return HeaderFilterResult(
@@ -94,10 +103,7 @@ def filter_rfc_header(raw_rfc_text: str) -> HeaderFilterResult:
         )
 
     # 2. Extract RFC ID (or standardized non-RFC Document-ID)
-    rfc_match = re.search(r"Request for Comments:\s*#?(\d+)", header_text, re.IGNORECASE)
-    doc_id_match = re.search(r"^Document-ID:\s*(.+)$", header_text, re.MULTILINE | re.IGNORECASE)
     proto_title_match = re.search(r"^Protocol-Title:\s*(.+)$", header_text, re.MULTILINE | re.IGNORECASE)
-    is_non_rfc_spec = bool(doc_id_match) and not bool(rfc_match)
     rfc_id = f"RFC {rfc_match.group(1)}" if rfc_match else (doc_id_match.group(1).strip() if doc_id_match else None)
 
     # 3. Extract Category (stop at multiple spaces before right-column date)
@@ -114,26 +120,35 @@ def filter_rfc_header(raw_rfc_text: str) -> HeaderFilterResult:
                 disqualification_reason=f"Category '{category}' is not a protocol specification",
             )
 
-    # 4. Extract Title: lines between author/category block and "Status of This Memo" (or top header fallback for pre-RFC-2223 RFCs)
-    title: Optional[str] = None
+    # 4. Extract Title: prefer Protocol-Title header for non-RFC specs, else lines above Status/Abstract
+    title: Optional[str] = proto_title_match.group(1).strip() if (is_non_rfc_spec and proto_title_match) else None
     status_idx = next(
-        (i for i, l in enumerate(lines) if re.search(r"^\s*(Status of [Tt]his Memo|Abstract)\b", l, re.IGNORECASE)),
+        (i for i, l in enumerate(lines) if re.search(r"^\s*(Status of (?:[Tt]his )?Memo|Abstract)\b", l, re.IGNORECASE)),
         None,
     )
 
     title_candidate_lines = []
-    if status_idx is not None:
-        # Search backwards from Status of This Memo for consecutive non-empty lines
+    if title is None and status_idx is not None:
+        # Search backwards from Status of This Memo for consecutive non-empty lines, skipping Copyright notice blocks
         idx = status_idx - 1
-        while idx >= 0 and not lines[idx].strip():
-            idx -= 1
-        while idx >= 0 and lines[idx].strip():
-            line_str = lines[idx].strip()
-            if re.search(r"(Category:|Updates:|Obsoletes:|Request for Comments|Network Working Group|ISSN:)", line_str, re.IGNORECASE):
-                break
-            title_candidate_lines.insert(0, line_str)
-            idx -= 1
-    else:
+        while idx >= 0:
+            while idx >= 0 and not lines[idx].strip():
+                idx -= 1
+            block_lines: list[str] = []
+            while idx >= 0 and lines[idx].strip():
+                line_str = lines[idx].strip()
+                if re.search(r"(Category:|Updates:|Obsoletes:|Request for Comments|Network Working Group|ISSN:)", line_str, re.IGNORECASE):
+                    idx = -1
+                    break
+                block_lines.insert(0, line_str)
+                idx -= 1
+            block_text = " ".join(block_lines).strip()
+            if block_text and re.search(r"^\s*(?:Copyright\s*\([cC]\)|Copyright\s+Notice|All\s+Rights\s+Reserved)", block_text, re.IGNORECASE):
+                continue
+            if block_lines:
+                title_candidate_lines = block_lines
+            break
+    elif title is None:
         # Legacy pre-RFC-2223 format (no "Status of This Memo" or "Abstract"):
         # Find the end of the top header block within the first 30 lines, then take the first centered/indented title block.
         header_end_idx = 0
@@ -150,7 +165,7 @@ def filter_rfc_header(raw_rfc_text: str) -> HeaderFilterResult:
             title_candidate_lines.append(line_str)
             idx += 1
 
-    if title_candidate_lines:
+    if title is None and title_candidate_lines:
         title = " ".join(title_candidate_lines)
 
     # 5. Check Title Keywords
@@ -158,7 +173,7 @@ def filter_rfc_header(raw_rfc_text: str) -> HeaderFilterResult:
         title = proto_title_match.group(1).strip()
     if title:
         title_lower = title.lower()
-        _non_rfc_allowed = {"architecture", "framework", "framework for", "security mechanisms", "data model"}
+        _non_rfc_allowed = {"framework", "data model"}
         _active_keywords = (
             [kw for kw in DISQUALIFIED_TITLE_KEYWORDS if kw.strip().lower() not in _non_rfc_allowed]
             if is_non_rfc_spec

@@ -82,7 +82,7 @@ _SKIP_FILE_STEMS: frozenset[str] = frozenset(
 )
 
 _NON_RFC_ALLOWED_TITLE_WORDS: frozenset[str] = frozenset(
-    {"architecture", "framework", "framework for", "security mechanisms", "data model"}
+    {"framework", "data model"}
 )
 
 # Weighted regex signatures for the 6 cryptographic complexity regimes
